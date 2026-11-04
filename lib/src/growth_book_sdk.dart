@@ -273,7 +273,10 @@ class GrowthBookSDK extends FeaturesFlowDelegate {
   ///   await sdk.dispose();
   /// }
   /// ```
+  /// Also releases the record of which exposures this instance has reported,
+  /// matching `destroy()` in the reference SDK.
   Future<void> dispose() {
+    _experimentHelper.clear();
     return _pluginRegistry.close();
   }
 
