@@ -77,9 +77,10 @@ void main() {
         final recorded = sdk.getAllResults()['banner-exp'];
 
         expect(recorded, isNotNull);
-        expect(recorded!.variationID, feature.experimentResult?.variationID);
-        expect(recorded.value, feature.value);
-        expect(recorded.inExperiment, isTrue);
+        expect(recorded!.experimentResult.variationID,
+            feature.experimentResult?.variationID);
+        expect(recorded.experimentResult.value, feature.value);
+        expect(recorded.experimentResult.inExperiment, isTrue);
       });
 
       test('evalFeature records the same way feature does', () async {
@@ -153,7 +154,7 @@ void main() {
             reason: 'the condition must exclude this user');
         final recorded = sdk.getAllResults()['excluded-exp'];
         expect(recorded, isNotNull);
-        expect(recorded!.inExperiment, isFalse);
+        expect(recorded!.experimentResult.inExperiment, isFalse);
       });
 
       test('repeated reads of the same feature keep a single entry', () async {
@@ -198,10 +199,12 @@ void main() {
         sdk.evalFeature('banner');
 
         final after = sdk.getAllResults()['banner-exp']!;
-        expect(after.variationID, before.variationID,
+        expect(after.experimentResult.variationID,
+            before.experimentResult.variationID,
             reason: 'the assignment itself must not have moved');
-        expect(after.value, isNot(before.value));
-        expect(after.value, endsWith('-v2'));
+        expect(
+            after.experimentResult.value, isNot(before.experimentResult.value));
+        expect(after.experimentResult.value, endsWith('-v2'));
       });
 
       test('last write wins when a direct run collides with a feature rule',
@@ -213,7 +216,8 @@ void main() {
         // Force the direct run onto the other variation so the two results are
         // distinguishable.
         sdk.feature('banner');
-        final viaFeature = sdk.getAllResults()['banner-exp']!.variationID;
+        final viaFeature =
+            sdk.getAllResults()['banner-exp']!.experimentResult.variationID;
 
         sdk.run(GBExperiment(
           key: 'banner-exp',
@@ -221,8 +225,8 @@ void main() {
           force: viaFeature == 0 ? 1 : 0,
         ));
 
-        expect(
-            sdk.getAllResults()['banner-exp']!.variationID, isNot(viaFeature));
+        expect(sdk.getAllResults()['banner-exp']!.experimentResult.variationID,
+            isNot(viaFeature));
       });
 
       test('dispose clears the accumulated results', () async {
@@ -267,8 +271,10 @@ void main() {
         });
 
         sdk.feature('banner');
-        sdk.getAllResults().clear();
 
+        // The map is unmodifiable, so a caller cannot write the SDK's record
+        // of what a user was shown — not even by accident.
+        expect(() => sdk.getAllResults().clear(), throwsUnsupportedError);
         expect(sdk.getAllResults(), contains('banner-exp'));
       });
     });
@@ -460,7 +466,7 @@ void main() {
         final sdk = await buildSdk(features: {
           'banner': featureRunning('banner-exp'),
         });
-        Map<String, GBExperimentResult>? visible;
+        Map<String, AssignedExperiment>? visible;
         sdk.subscribe((_, __) => visible = sdk.getAllResults());
 
         sdk.feature('banner');

@@ -313,16 +313,19 @@ if (purchaseCompleted) {
 `getAllResults()` answers "which experiments is this user in", and `subscribe()`
 reports assignments as they happen. Both cover experiments reached through a
 feature rule, not just the ones passed to `run(...)` — in practice most
-experiments arrive that way:
+experiments arrive that way.
+
+Each entry carries the experiment alongside its result, so a debug screen or a
+support tool does not have to look the definition up again:
 
 ```dart
 // A feature whose rule runs an experiment
 sdk.feature('checkout_button');
 
 // ...is in the results map under its experiment key
-final results = sdk.getAllResults();          // {'checkout_button_test': ...}
-final assignment = results['checkout_button_test'];
-print('variation ${assignment?.variationID}, in experiment: ${assignment?.inExperiment}');
+final assignment = sdk.getAllResults()['checkout_button_test'];
+print('variation ${assignment?.experimentResult.variationID} '
+    'of ${assignment?.experiment.variations.length}');
 
 // Subscribers see the same assignments live
 final unsubscribe = sdk.subscribe((experiment, result) {
@@ -337,8 +340,20 @@ A few things worth knowing:
 - A feature rule is re-evaluated on every read, but subscribers are only notified
   when the assignment actually changes — participation or variation. The results
   map always reflects the latest evaluation.
-- `getAllResults()` returns a snapshot; mutating it does not affect the SDK.
+- `getAllResults()` returns a read-only snapshot: later evaluations do not change
+  a map already handed out, and adding or removing entries throws. Copy it with
+  `Map.of(...)` to edit it. The entries are shared with the SDK, so treat them as
+  read-only too.
 - `dispose()` clears the accumulated results along with the plugins.
+
+> **Changed in 6.0.0.** `getAllResults()` used to return
+> `Map<String, GBExperimentResult>`. Where you read `results[key]`, read
+> `results[key].experimentResult` instead. The returned map is now read-only,
+> so code that edited it compiles but throws `UnsupportedError`; copy it with
+> `Map.of(...)` first. The SDK's `assigned` field, which exposed the same data
+> as a mutable map, is private now; `getAllResults()` replaces it. So are
+> `subscriptions`, `fireSubscriptions()` and `updateSubscriptions()`: use
+> `subscribe()` and `clearSubscriptions()`.
 
 ### User Attributes & Targeting
 
