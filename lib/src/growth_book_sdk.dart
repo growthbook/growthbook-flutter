@@ -30,6 +30,7 @@ class GBSDKBuilderApp {
       this.backgroundSync = false,
       this.remoteEval = false,
       this.ttlSeconds = 60,
+      this.requestTimeout = DioClient.defaultRequestTimeout,
       this.url});
 
   final String apiKey;
@@ -47,6 +48,14 @@ class GBSDKBuilderApp {
   final bool remoteEval;
   final String? url;
   final int ttlSeconds;
+
+  /// How long a features or remote-eval request may take before it fails and
+  /// [initialize] falls back to the cached or inline features. See
+  /// [DioClient.new] for what the limit covers. [Duration.zero] waits
+  /// indefinitely; a negative value makes [initialize] throw.
+  ///
+  /// Ignored when [client] is supplied: a custom client owns its timeouts.
+  final Duration requestTimeout;
 
   // ignore: deprecated_member_use_from_same_package
   CacheRefreshHandler? refreshHandler;
@@ -73,7 +82,7 @@ class GBSDKBuilderApp {
         url: url);
     final gb = GrowthBookSDK._(
         context: gbContext,
-        client: client,
+        client: client ?? DioClient(requestTimeout: requestTimeout),
         onInitializationFailure: onInitializationFailure,
         refreshHandler: refreshHandler,
         refreshHandlerV2: refreshHandlerV2,

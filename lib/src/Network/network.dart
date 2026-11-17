@@ -32,9 +32,31 @@ abstract class BaseClient {
 }
 
 class DioClient extends BaseClient {
-  DioClient() : _dio = Dio();
+  /// Creates a client whose features and remote-eval requests give up after
+  /// [requestTimeout].
+  ///
+  /// The limit applies to connecting, to sending the request body, and to
+  /// waiting for the response, each on its own. The SSE stream only gets the
+  /// connect limit: once open it may legitimately stay silent for a long time.
+  /// Pass [Duration.zero] to wait indefinitely; a negative value throws an
+  /// [ArgumentError].
+  DioClient({this.requestTimeout = defaultRequestTimeout})
+      : _dio = Dio(BaseOptions(connectTimeout: _checked(requestTimeout)));
+
+  /// Matches the network round limit of the Kotlin SDK.
+  static const Duration defaultRequestTimeout = Duration(seconds: 30);
+
+  final Duration requestTimeout;
 
   final Dio _dio;
+
+  static Duration _checked(Duration timeout) {
+    if (timeout.isNegative) {
+      throw ArgumentError.value(
+          timeout, 'requestTimeout', 'must not be negative');
+    }
+    return timeout;
+  }
 
   Dio get client => _dio;
   String? lastKnownId;
@@ -132,6 +154,7 @@ class DioClient extends BaseClient {
         url,
         options: Options(
           headers: headers,
+          receiveTimeout: requestTimeout,
           validateStatus: (status) =>
               status != null &&
               ((status >= 200 && status < 300) || status == 304),
@@ -197,6 +220,8 @@ class DioClient extends BaseClient {
             'Content-Type': 'application/json',
             'Accept': 'application/json',
           },
+          sendTimeout: requestTimeout,
+          receiveTimeout: requestTimeout,
         ),
       );
       await onSuccess(response.data);
