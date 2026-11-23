@@ -103,4 +103,17 @@ void main() {
     expect(await failed.future, isReceiveTimeout);
     expect(stopwatch.elapsed, lessThan(const Duration(seconds: 5)));
   });
+
+  test('rejects requestTimeout together with a custom client', () {
+    expect(
+      GBSDKBuilderApp(
+        apiKey: 'sdk-timeout-test',
+        hostURL: 'http://127.0.0.1/',
+        growthBookTrackingCallBack: (_) {},
+        client: DioClient(),
+        requestTimeout: const Duration(seconds: 3),
+      ).initialize(),
+      throwsArgumentError,
+    );
+  });
 }

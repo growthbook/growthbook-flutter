@@ -30,7 +30,7 @@ class GBSDKBuilderApp {
       this.backgroundSync = false,
       this.remoteEval = false,
       this.ttlSeconds = 60,
-      this.requestTimeout = DioClient.defaultRequestTimeout,
+      this.requestTimeout,
       this.url});
 
   final String apiKey;
@@ -50,12 +50,14 @@ class GBSDKBuilderApp {
   final int ttlSeconds;
 
   /// How long a features or remote-eval request may take before it fails and
-  /// [initialize] falls back to the cached or inline features. See
-  /// [DioClient.new] for what the limit covers. [Duration.zero] waits
-  /// indefinitely; a negative value makes [initialize] throw.
+  /// [initialize] falls back to the cached or inline features. Defaults to
+  /// [DioClient.defaultRequestTimeout]; see [DioClient.new] for what the limit
+  /// covers. [Duration.zero] waits indefinitely; a negative value makes
+  /// [initialize] throw.
   ///
-  /// Ignored when [client] is supplied: a custom client owns its timeouts.
-  final Duration requestTimeout;
+  /// A custom [client] owns its timeouts, so passing both makes [initialize]
+  /// throw an [ArgumentError] instead of silently ignoring this value.
+  final Duration? requestTimeout;
 
   // ignore: deprecated_member_use_from_same_package
   CacheRefreshHandler? refreshHandler;
@@ -65,6 +67,10 @@ class GBSDKBuilderApp {
   final List<GrowthBookPlugin> _plugins = [];
 
   Future<GrowthBookSDK> initialize() async {
+    if (client != null && requestTimeout != null) {
+      throw ArgumentError.value(requestTimeout, 'requestTimeout',
+          'cannot be combined with a custom client; set the timeout on it');
+    }
     final gbContext = GBContext(
         apiKey: apiKey,
         encryptionKey: encryptionKey,
@@ -82,7 +88,10 @@ class GBSDKBuilderApp {
         url: url);
     final gb = GrowthBookSDK._(
         context: gbContext,
-        client: client ?? DioClient(requestTimeout: requestTimeout),
+        client: client ??
+            DioClient(
+                requestTimeout:
+                    requestTimeout ?? DioClient.defaultRequestTimeout),
         onInitializationFailure: onInitializationFailure,
         refreshHandler: refreshHandler,
         refreshHandlerV2: refreshHandlerV2,
