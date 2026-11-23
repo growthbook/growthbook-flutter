@@ -1,7 +1,9 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:developer';
 
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart';
 import 'package:growthbook_sdk_flutter/src/Network/lru_etag_cache.dart';
 import 'package:growthbook_sdk_flutter/src/Network/sse_event_transformer.dart';
 
@@ -35,18 +37,37 @@ class DioClient extends BaseClient {
   /// Creates a client whose features and remote-eval requests give up after
   /// [requestTimeout].
   ///
-  /// The limit applies to connecting, to sending the request body, and to
-  /// waiting for the response, each on its own. The SSE stream only gets the
-  /// connect limit: once open it may legitimately stay silent for a long time.
+  /// The limit is a total budget for each features GET and remote-eval POST:
+  /// connecting, sending and receiving the whole body must fit in it, so a
+  /// server that keeps trickling bytes is cut off as well as a silent one. On
+  /// expiry the request is cancelled and fails with a
+  /// [DioExceptionType.receiveTimeout].
+  ///
+  /// The SSE stream is bounded only until its response headers arrive: once
+  /// open it may legitimately stay silent for a long time. On the web the
+  /// stream gets no limit at all, because the browser adapter only completes
+  /// the request when the connection closes.
+  ///
   /// Pass [Duration.zero] to wait indefinitely; a negative value throws an
   /// [ArgumentError].
-  DioClient({this.requestTimeout = defaultRequestTimeout})
-      : _dio = Dio(BaseOptions(connectTimeout: _checked(requestTimeout)));
+  DioClient({
+    this.requestTimeout = defaultRequestTimeout,
+    @visibleForTesting bool isWeb = kIsWeb,
+  })  : _isWeb = isWeb,
+        _dio = Dio(BaseOptions(
+          // On the web the adapter folds connectTimeout into xhr.timeout,
+          // which caps the whole XHR and would abort the SSE stream.
+          connectTimeout: isWeb ? null : _checked(requestTimeout),
+        )) {
+    if (isWeb) _checked(requestTimeout);
+  }
 
   /// Matches the network round limit of the Kotlin SDK.
   static const Duration defaultRequestTimeout = Duration(seconds: 30);
 
   final Duration requestTimeout;
+
+  final bool _isWeb;
 
   final Dio _dio;
 
@@ -56,6 +77,29 @@ class DioClient extends BaseClient {
           timeout, 'requestTimeout', 'must not be negative');
     }
     return timeout;
+  }
+
+  /// Runs [send] with a [CancelToken] that fires after [requestTimeout], and
+  /// reports the expiry as a receive timeout rather than a cancellation.
+  Future<Response<T>> _withDeadline<T>(
+    Future<Response<T>> Function(CancelToken? cancelToken) send,
+  ) async {
+    if (requestTimeout == Duration.zero) return send(null);
+    final cancelToken = CancelToken();
+    final deadline = Timer(requestTimeout, cancelToken.cancel);
+    try {
+      return await send(cancelToken);
+    } on DioException catch (e) {
+      if (e.type == DioExceptionType.cancel && cancelToken.isCancelled) {
+        throw DioException.receiveTimeout(
+          timeout: requestTimeout,
+          requestOptions: e.requestOptions,
+        );
+      }
+      rethrow;
+    } finally {
+      deadline.cancel();
+    }
   }
 
   Dio get client => _dio;
@@ -72,10 +116,13 @@ class DioClient extends BaseClient {
   }) async {
     try {
       log('Establishing SSE connection to: $url');
-      final resp = await _dio.get(
-        url,
-        options: Options(responseType: ResponseType.stream),
-      );
+      final options = Options(responseType: ResponseType.stream);
+      // The future completes when the headers arrive, so the deadline bounds
+      // only the wait for them. On the web it would complete at close instead.
+      final resp = _isWeb
+          ? await _dio.get(url, options: options)
+          : await _withDeadline((cancelToken) =>
+              _dio.get(url, options: options, cancelToken: cancelToken));
 
       final data = resp.data;
       final statusCode = resp.statusCode;
@@ -150,16 +197,17 @@ class DioClient extends BaseClient {
         headers["Cache-Control"] = "max-age=3600";
       }
 
-      final response = await _dio.get(
-        url,
-        options: Options(
-          headers: headers,
-          receiveTimeout: requestTimeout,
-          validateStatus: (status) =>
-              status != null &&
-              ((status >= 200 && status < 300) || status == 304),
-        ),
-      );
+      final response = await _withDeadline((cancelToken) => _dio.get(
+            url,
+            cancelToken: cancelToken,
+            options: Options(
+              headers: headers,
+              receiveTimeout: requestTimeout,
+              validateStatus: (status) =>
+                  status != null &&
+                  ((status >= 200 && status < 300) || status == 304),
+            ),
+          ));
 
       final newEtag = response.headers.value("etag");
       if (newEtag != null && _featuresRegex.hasMatch(url)) {
@@ -212,18 +260,19 @@ class DioClient extends BaseClient {
     OnError onError,
   ) async {
     try {
-      Response response = await _dio.post(
-        baseUrl,
-        data: params,
-        options: Options(
-          headers: {
-            'Content-Type': 'application/json',
-            'Accept': 'application/json',
-          },
-          sendTimeout: requestTimeout,
-          receiveTimeout: requestTimeout,
-        ),
-      );
+      Response response = await _withDeadline((cancelToken) => _dio.post(
+            baseUrl,
+            data: params,
+            cancelToken: cancelToken,
+            options: Options(
+              headers: {
+                'Content-Type': 'application/json',
+                'Accept': 'application/json',
+              },
+              sendTimeout: requestTimeout,
+              receiveTimeout: requestTimeout,
+            ),
+          ));
       await onSuccess(response.data);
     } catch (e, s) {
       onError(e, s);
