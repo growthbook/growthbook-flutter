@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:growthbook_sdk_flutter/growthbook_sdk_flutter.dart';
 
 /// Answers features GETs and remote-eval POSTs from a script: each request
@@ -9,7 +11,12 @@ class ScriptedClient extends BaseClient {
   final List<Object?> script;
   int requests = 0;
 
+  /// When set, requests wait for it before answering, so a test can act while
+  /// a fetch is still in flight.
+  Completer<void>? gate;
+
   Future<void> _answer(OnSuccess onSuccess, OnError onError) async {
+    await gate?.future;
     final outcome =
         script[requests < script.length ? requests : script.length - 1];
     requests++;

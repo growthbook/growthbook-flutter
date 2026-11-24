@@ -416,7 +416,7 @@ final sdk = await GBSDKBuilderApp(
 - ✅ **Reduced API calls** with intelligent caching
 - ✅ **Offline resilience** with cached fallbacks
 
-### Refreshing
+### Refreshing and Retries
 
 `refresh()` fetches features from the network immediately, even while the cached features are still
 fresh:
@@ -424,6 +424,16 @@ fresh:
 ```dart
 await sdk.refresh();
 ```
+
+A failed fetch from `initialize()`, `refresh()`, the TTL refresh or a remote-eval round is retried in
+the background with exponential backoff: 1 s, 2 s, 4 s, 8 s, 16 s, at most five retries. The call
+itself returns after the first attempt, so `initialize()` is never held up by the backoff, and the
+cached or inline features stay in use meanwhile. A retry that succeeds updates the features and
+calls the refresh handlers as usual.
+
+Only failures that may pass are retried: timeouts, dropped connections, and HTTP 408, 429, 500, 502,
+503 and 504. Anything else, such as a 401 for a wrong client key, fails at once. `startPolling()` and
+`dispose()` cancel a pending retry, since polling backs off on its own.
 
 ### Sticky Bucketing
 
