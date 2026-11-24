@@ -104,7 +104,10 @@ class GBSDKBuilderApp {
         pluginRegistry: PluginRegistry(_plugins),
         ttlSeconds: ttlSeconds,
         pollingInterval: pollingInterval);
-    await gb.refresh();
+    // Not refresh(): that one always reaches the network, and initialization
+    // has to load the cached features first so a failed fetch still leaves
+    // the app with something to evaluate.
+    await gb._fetchRound(force: false);
     await gb.refreshStickyBucketService(null);
     gb._initializePlugins();
     return gb;
@@ -450,34 +453,37 @@ class GrowthBookSDK extends FeaturesFlowDelegate {
   }
 
   /// Runs one round and reports whether it ended with usable definitions.
-  Future<bool> _pollOnce() async {
+  Future<bool> _pollOnce() => _fetchRound(force: true);
+
+  /// Runs one features or remote-eval round. Never throws: a failure is
+  /// reported through the delegate and as a false result.
+  Future<bool> _fetchRound({required bool force}) async {
     try {
       return _context.remoteEval
           ? await _featureViewModel.fetchFeatures(
               context.getRemoteEvalUrl(),
               remoteEval: true,
               payload: _buildRemoteEvalPayload(),
-              force: true,
+              force: force,
             )
           : await _featureViewModel.fetchFeatures(
               context.getFeaturesURL(),
-              force: true,
+              force: force,
             );
     } catch (e) {
-      // A round must never take the loop down with it: one outage cannot stop a
-      // client refreshing for the rest of its life.
-      log('Poll failed: ${e.runtimeType}');
+      // A round must never take its caller down with it: one outage cannot
+      // stop a client refreshing for the rest of its life.
+      log('Fetch failed: ${e.runtimeType}');
       return false;
     }
   }
 
+  /// Fetches features from the network now, whatever the cache holds.
+  ///
+  /// Unlike the refresh that follows TTL expiry, this always issues a request,
+  /// even when the cached features are still fresh.
   Future<void> refresh() async {
-    if (_context.remoteEval) {
-      await refreshForRemoteEval();
-    } else {
-      log(context.getFeaturesURL().toString());
-      await _featureViewModel.fetchFeatures(context.getFeaturesURL());
-    }
+    await _fetchRound(force: true);
   }
 
   Map<String, GBExperimentResult> getAllResults() {
@@ -542,19 +548,7 @@ class GrowthBookSDK extends FeaturesFlowDelegate {
   void _triggerBackgroundRefreshIfNeeded() {
     if (!_context.backgroundSync && _featureViewModel.isCacheExpired()) {
       // Fire and forget - don't block feature evaluation
-
-      if (_context.remoteEval) {
-        refreshForRemoteEval().catchError((e) {
-          log('Background refresh failed: $e');
-        });
-      } else {
-        _featureViewModel
-            .fetchFeatures(context.getFeaturesURL())
-            .catchError((Object e) {
-          log('Background refresh failed: $e');
-          return false;
-        });
-      }
+      unawaited(_fetchRound(force: false));
     }
   }
 
@@ -735,12 +729,7 @@ class GrowthBookSDK extends FeaturesFlowDelegate {
 
   Future<void> refreshForRemoteEval() async {
     if (!context.remoteEval) return;
-
-    await _featureViewModel.fetchFeatures(
-      context.getRemoteEvalUrl(),
-      remoteEval: context.remoteEval,
-      payload: _buildRemoteEvalPayload(),
-    );
+    await _fetchRound(force: false);
   }
 
   /// The evalFeature method takes a single string argument, which is the unique identifier for the feature and returns a FeatureResult object.

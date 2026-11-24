@@ -416,6 +416,15 @@ final sdk = await GBSDKBuilderApp(
 - ✅ **Reduced API calls** with intelligent caching
 - ✅ **Offline resilience** with cached fallbacks
 
+### Refreshing
+
+`refresh()` fetches features from the network immediately, even while the cached features are still
+fresh:
+
+```dart
+await sdk.refresh();
+```
+
 ### Sticky Bucketing
 
 > 📖 **[Learn about sticky bucketing →](https://docs.growthbook.io/app/sticky-bucketing)**
@@ -544,8 +553,8 @@ Notes:
 
 - Polling is refused while `backgroundSync` is on, so enabling both is safe: the stream wins and
   `startPolling()` returns `false`.
-- Each round ignores `ttlSeconds`. A refresh skips the network while the cache is fresh, so an
-  interval shorter than the TTL would otherwise issue no requests at all.
+- Each round ignores `ttlSeconds`. The refresh that follows TTL expiry skips the network while the
+  cache is fresh, so an interval shorter than the TTL would otherwise issue no requests at all.
 - A failing host is backed off exponentially: the delay doubles per failure up to a five-minute cap,
   never drops below `pollingInterval` (a host that is down must not be polled more often than a
   healthy one), and is then spread by up to 100% — so with a one-minute interval the longest gap is
