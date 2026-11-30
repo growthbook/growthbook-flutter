@@ -191,6 +191,10 @@ class GrowthBookSDK extends FeaturesFlowDelegate {
 
   Map<String, AssignedExperiment> assigned = {};
 
+  /// Set by [dispose]. Keeps the tracking and feature usage callbacks off
+  /// every evaluation context built afterwards.
+  bool _disposed = false;
+
   /// The complete data regarding features & attributes etc.
   GBContext get context => _context;
 
@@ -208,6 +212,15 @@ class GrowthBookSDK extends FeaturesFlowDelegate {
     _evaluationContext = GBUtils.initializeEvalContext(
         _context, _refreshHandler,
         pluginRegistry: _pluginRegistry, experimentHelper: _experimentHelper);
+    // The rebuild reads the callbacks back out of GBContext, so a
+    // setAttributes() after dispose() would otherwise revive them.
+    if (_disposed) _detachCallbacks();
+  }
+
+  void _detachCallbacks() {
+    _evaluationContext.options
+      ..trackingCallBackWithUser = null
+      ..featureUsageCallbackWithUser = null;
   }
 
   void _initializePlugins() {
@@ -249,7 +262,12 @@ class GrowthBookSDK extends FeaturesFlowDelegate {
     return _pluginRegistry.flush();
   }
 
-  /// Releases resources held by all registered plugins.
+  /// Releases resources held by all registered plugins, and stops this
+  /// instance reporting anything further.
+  ///
+  /// After this the tracking and feature usage callbacks no longer fire, and
+  /// the record of which exposures were already reported is released, matching
+  /// `destroy()` in the reference SDK. Evaluations still return values.
   ///
   /// **Always await this** when the SDK instance is no longer needed —
   /// tracking plugins buffer events in memory and rely on `close()` to flush
@@ -273,9 +291,11 @@ class GrowthBookSDK extends FeaturesFlowDelegate {
   ///   await sdk.dispose();
   /// }
   /// ```
-  /// Also releases the record of which exposures this instance has reported,
-  /// matching `destroy()` in the reference SDK.
   Future<void> dispose() {
+    // Detach before clearing: with the history gone, a callback still
+    // attached would report every exposure a second time.
+    _disposed = true;
+    _detachCallbacks();
     _experimentHelper.clear();
     return _pluginRegistry.close();
   }
