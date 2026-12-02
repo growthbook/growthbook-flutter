@@ -7,6 +7,7 @@ import 'package:growthbook_sdk_flutter/src/Evaluator/experiment_helper.dart';
 import 'package:growthbook_sdk_flutter/src/Model/remote_eval_model.dart';
 import 'package:growthbook_sdk_flutter/src/MultiUserMode/Model/evaluation_context.dart';
 import 'package:growthbook_sdk_flutter/src/Utils/crypto.dart';
+import 'package:growthbook_sdk_flutter/src/Utils/fetch_retry.dart';
 import 'package:growthbook_sdk_flutter/src/Utils/logger.dart';
 import 'package:growthbook_sdk_flutter/src/Utils/poll_backoff.dart';
 
@@ -104,7 +105,10 @@ class GBSDKBuilderApp {
         pluginRegistry: PluginRegistry(_plugins),
         ttlSeconds: ttlSeconds,
         pollingInterval: pollingInterval);
-    await gb.refresh();
+    // Not refresh(): that one always reaches the network, and initialization
+    // has to load the cached features first so a failed fetch still leaves
+    // the app with something to evaluate.
+    await gb._fetchWithRetry(force: false);
     await gb.refreshStickyBucketService(null);
     gb._initializePlugins();
     return gb;
@@ -225,6 +229,16 @@ class GrowthBookSDK extends FeaturesFlowDelegate {
   /// Consecutive failed rounds, which drive the backoff.
   int _pollFailures = 0;
 
+  /// Next retry of a failed fetch, or null when no retry is pending.
+  Timer? _retryTimer;
+
+  /// Retries already scheduled in the current chain.
+  int _retryAttempts = 0;
+
+  /// Set by [dispose]. A round still in flight then fails or succeeds into an
+  /// instance the app has torn down, and must not start or continue retries.
+  bool _disposed = false;
+
   /// Whether features have been loaded at least once, from cache or network.
   /// Failures after that are refresh failures, not initialization failures.
   bool _featuresLoaded = false;
@@ -320,7 +334,9 @@ class GrowthBookSDK extends FeaturesFlowDelegate {
   /// }
   /// ```
   Future<void> dispose() {
+    _disposed = true;
     stopPolling();
+    _cancelRetries();
     return _pluginRegistry.close();
   }
 
@@ -333,6 +349,7 @@ class GrowthBookSDK extends FeaturesFlowDelegate {
     _featuresLoaded = true;
     _updateEvaluationContext();
     if (isRemote) {
+      _cancelRetries();
       log('Features updated from remote source, triggering refresh handler');
       _refreshHandler?.call(true);
       _refreshHandlerV2?.call(true, null);
@@ -343,6 +360,7 @@ class GrowthBookSDK extends FeaturesFlowDelegate {
   void featuresNotModified() {
     // A 304 confirms the definitions already in memory, so the load stands.
     _featuresLoaded = true;
+    _cancelRetries();
     _refreshHandler?.call(true);
     _refreshHandlerV2?.call(true, null);
   }
@@ -418,6 +436,9 @@ class GrowthBookSDK extends FeaturesFlowDelegate {
     }
     if (isPolling) return true;
 
+    // Polling has its own backoff; a retry chain alongside it would double the
+    // requests to a host that is already failing.
+    _cancelRetries();
     _pollFailures = 0;
     _scheduleNextPoll(interval);
     return true;
@@ -451,34 +472,102 @@ class GrowthBookSDK extends FeaturesFlowDelegate {
 
   /// Runs one round and reports whether it ended with usable definitions.
   Future<bool> _pollOnce() async {
+    final outcome = await _fetchRound(force: true);
+    if (!outcome.succeeded) log('Poll failed: ${outcome.error.runtimeType}');
+    return outcome.succeeded;
+  }
+
+  /// Runs one features or remote-eval round and returns how it ended. Never
+  /// throws: a failure is reported through the delegate and in the outcome.
+  ///
+  /// The outcome is this round's own. Retries decide from it rather than from
+  /// instance state, because another round can start while this one is still
+  /// reporting - a refresh handler that reads a flag is enough.
+  Future<FetchOutcome> _fetchRound({required bool force}) async {
     try {
       return _context.remoteEval
-          ? await _featureViewModel.fetchFeatures(
+          ? await _featureViewModel.fetchOutcome(
               context.getRemoteEvalUrl(),
               remoteEval: true,
               payload: _buildRemoteEvalPayload(),
-              force: true,
+              force: force,
             )
-          : await _featureViewModel.fetchFeatures(
+          : await _featureViewModel.fetchOutcome(
               context.getFeaturesURL(),
-              force: true,
+              force: force,
             );
     } catch (e) {
-      // A round must never take the loop down with it: one outage cannot stop a
-      // client refreshing for the rest of its life.
-      log('Poll failed: ${e.runtimeType}');
-      return false;
+      // A round must never take its caller down with it: one outage cannot
+      // stop a client refreshing for the rest of its life.
+      return (succeeded: false, error: e);
     }
   }
 
-  Future<void> refresh() async {
-    if (_context.remoteEval) {
-      await refreshForRemoteEval();
-    } else {
-      log(context.getFeaturesURL().toString());
-      await _featureViewModel.fetchFeatures(context.getFeaturesURL());
-    }
+  /// Runs a round and, if it failed for a reason that may pass, keeps retrying
+  /// in the background so the caller is not held up by the backoff.
+  Future<void> _fetchWithRetry({required bool force}) async {
+    final outcome = await _fetchRound(force: force);
+    if (!outcome.succeeded) _startRetries(outcome.error);
   }
+
+  void _startRetries(Object? error) {
+    // One chain at a time, and none while polling: the poll loop already
+    // retries on its own schedule. None after dispose() either: a round that
+    // was in flight when it ran still ends up here.
+    if (_disposed || _retryTimer != null || isPolling) return;
+    if (!isRetryableFetchError(error)) {
+      logger.w('Feature fetch failed and will not be retried: '
+          '${error.runtimeType}');
+      return;
+    }
+    _retryAttempts = 0;
+    _scheduleRetry();
+  }
+
+  void _scheduleRetry() {
+    if (_disposed) return;
+    if (_retryAttempts >= maxFetchRetries) {
+      _retryTimer = null;
+      logger.w('Feature fetch failed after $maxFetchRetries retries; '
+          'keeping the cached features.');
+      return;
+    }
+    final attempt = ++_retryAttempts;
+    final delay = fetchRetryDelay(attempt);
+    logger.w('Feature fetch failed. Retry attempt $attempt/$maxFetchRetries '
+        'in ${delay.inMilliseconds}ms.');
+    late final Timer timer;
+    timer = Timer(delay, () async {
+      final outcome = await _fetchRound(force: true);
+      // A success anywhere cancels the chain, and so do dispose() and
+      // startPolling(); a fired Timer cannot be cancelled, so check instead.
+      if (_disposed || !identical(_retryTimer, timer)) return;
+      if (outcome.succeeded) {
+        _retryTimer = null;
+      } else if (!isRetryableFetchError(outcome.error)) {
+        _retryTimer = null;
+        logger.w('Feature fetch failed and will not be retried: '
+            '${outcome.error.runtimeType}');
+      } else {
+        _scheduleRetry();
+      }
+    });
+    _retryTimer = timer;
+  }
+
+  void _cancelRetries() {
+    _retryTimer?.cancel();
+    _retryTimer = null;
+  }
+
+  /// Fetches features from the network now, whatever the cache holds.
+  ///
+  /// Unlike the refresh that follows TTL expiry, this always issues a request,
+  /// even when the cached features are still fresh. If it fails for a reason
+  /// that may pass - a timeout, a dropped connection, a 5xx - it is retried in
+  /// the background up to five times, starting about 1 s apart and doubling,
+  /// with jitter; the returned future completes after the first attempt.
+  Future<void> refresh() => _fetchWithRetry(force: true);
 
   Map<String, GBExperimentResult> getAllResults() {
     final Map<String, GBExperimentResult> results = {};
@@ -542,19 +631,7 @@ class GrowthBookSDK extends FeaturesFlowDelegate {
   void _triggerBackgroundRefreshIfNeeded() {
     if (!_context.backgroundSync && _featureViewModel.isCacheExpired()) {
       // Fire and forget - don't block feature evaluation
-
-      if (_context.remoteEval) {
-        refreshForRemoteEval().catchError((e) {
-          log('Background refresh failed: $e');
-        });
-      } else {
-        _featureViewModel
-            .fetchFeatures(context.getFeaturesURL())
-            .catchError((Object e) {
-          log('Background refresh failed: $e');
-          return false;
-        });
-      }
+      unawaited(_fetchWithRetry(force: false));
     }
   }
 
@@ -735,12 +812,7 @@ class GrowthBookSDK extends FeaturesFlowDelegate {
 
   Future<void> refreshForRemoteEval() async {
     if (!context.remoteEval) return;
-
-    await _featureViewModel.fetchFeatures(
-      context.getRemoteEvalUrl(),
-      remoteEval: context.remoteEval,
-      payload: _buildRemoteEvalPayload(),
-    );
+    await _fetchWithRetry(force: false);
   }
 
   /// The evalFeature method takes a single string argument, which is the unique identifier for the feature and returns a FeatureResult object.

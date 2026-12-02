@@ -416,6 +416,26 @@ final sdk = await GBSDKBuilderApp(
 - ✅ **Reduced API calls** with intelligent caching
 - ✅ **Offline resilience** with cached fallbacks
 
+### Refreshing and Retries
+
+`refresh()` fetches features from the network immediately, even while the cached features are still
+fresh:
+
+```dart
+await sdk.refresh();
+```
+
+A failed fetch from `initialize()`, `refresh()`, the TTL refresh or a remote-eval round is retried in
+the background with exponential backoff: about 1 s, 2 s, 4 s, 8 s, 16 s, at most five retries. Each
+delay is spread by up to 100% so that many devices failing together do not retry in lockstep. The call
+itself returns after the first attempt, so `initialize()` is never held up by the backoff, and the
+cached or inline features stay in use meanwhile. A retry that succeeds updates the features and
+calls the refresh handlers as usual.
+
+Only failures that may pass are retried: timeouts, dropped connections, and HTTP 408, 429, 500, 502,
+503 and 504. Anything else, such as a 401 for a wrong client key, fails at once. `startPolling()` and
+`dispose()` cancel a pending retry, since polling backs off on its own.
+
 ### Sticky Bucketing
 
 > 📖 **[Learn about sticky bucketing →](https://docs.growthbook.io/app/sticky-bucketing)**
@@ -544,8 +564,8 @@ Notes:
 
 - Polling is refused while `backgroundSync` is on, so enabling both is safe: the stream wins and
   `startPolling()` returns `false`.
-- Each round ignores `ttlSeconds`. A refresh skips the network while the cache is fresh, so an
-  interval shorter than the TTL would otherwise issue no requests at all.
+- Each round ignores `ttlSeconds`. The refresh that follows TTL expiry skips the network while the
+  cache is fresh, so an interval shorter than the TTL would otherwise issue no requests at all.
 - A failing host is backed off exponentially: the delay doubles per failure up to a five-minute cap,
   never drops below `pollingInterval` (a host that is down must not be polled more often than a
   healthy one), and is then spread by up to 100% — so with a one-minute interval the longest gap is
