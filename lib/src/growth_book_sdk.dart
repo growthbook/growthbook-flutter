@@ -31,6 +31,7 @@ class GBSDKBuilderApp {
       this.backgroundSync = false,
       this.remoteEval = false,
       this.ttlSeconds = 60,
+      this.requestTimeout,
       this.url});
 
   final String apiKey;
@@ -49,6 +50,16 @@ class GBSDKBuilderApp {
   final String? url;
   final int ttlSeconds;
 
+  /// How long a features or remote-eval request may take before it fails and
+  /// [initialize] falls back to the cached or inline features. Defaults to
+  /// [DioClient.defaultRequestTimeout]; see [DioClient.new] for what the limit
+  /// covers. [Duration.zero] waits indefinitely; a negative value makes
+  /// [initialize] throw.
+  ///
+  /// A custom [client] owns its timeouts, so passing both makes [initialize]
+  /// throw an [ArgumentError] instead of silently ignoring this value.
+  final Duration? requestTimeout;
+
   // ignore: deprecated_member_use_from_same_package
   CacheRefreshHandler? refreshHandler;
   CacheRefreshHandlerV2? refreshHandlerV2;
@@ -58,6 +69,10 @@ class GBSDKBuilderApp {
   List<String>? _remoteGroupIds;
 
   Future<GrowthBookSDK> initialize() async {
+    if (client != null && requestTimeout != null) {
+      throw ArgumentError.value(requestTimeout, 'requestTimeout',
+          'cannot be combined with a custom client; set the timeout on it');
+    }
     final gbContext = GBContext(
         apiKey: apiKey,
         encryptionKey: encryptionKey,
@@ -76,7 +91,10 @@ class GBSDKBuilderApp {
         remoteGroupIds: _remoteGroupIds);
     final gb = GrowthBookSDK._(
         context: gbContext,
-        client: client,
+        client: client ??
+            DioClient(
+                requestTimeout:
+                    requestTimeout ?? DioClient.defaultRequestTimeout),
         onInitializationFailure: onInitializationFailure,
         refreshHandler: refreshHandler,
         refreshHandlerV2: refreshHandlerV2,
