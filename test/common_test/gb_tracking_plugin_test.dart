@@ -506,10 +506,87 @@ void main() {
       expect(allEvents().length, equals(2));
     });
 
-    test('attributes are not part of the dedupe key', () async {
+    test('a second user evaluating the same flag is still reported', () async {
+      // Feature usage belongs to whoever was evaluated. Keyed on the event
+      // alone, the second user's evaluation looks like a repeat of the first
+      // and never reaches the ingestor at all.
       final plugin = makePlugin();
       plugin.onFeatureEvaluated('flag', featureResult(), {'id': 'user-1'});
       plugin.onFeatureEvaluated('flag', featureResult(), {'id': 'user-2'});
+      await plugin.flush();
+
+      expect(allEvents().length, equals(2));
+    });
+
+    test('the same user evaluating the same flag is still deduped', () async {
+      final plugin = makePlugin();
+      plugin.onFeatureEvaluated('flag', featureResult(), {'id': 'user-1'});
+      plugin.onFeatureEvaluated('flag', featureResult(), {'id': 'user-1'});
+      await plugin.flush();
+
+      expect(allEvents().length, equals(1));
+    });
+
+    test('attribute order does not split the dedupe key', () async {
+      final plugin = makePlugin();
+      plugin.onFeatureEvaluated(
+          'flag', featureResult(), {'id': 'user-1', 'plan': 'pro'});
+      plugin.onFeatureEvaluated(
+          'flag', featureResult(), {'plan': 'pro', 'id': 'user-1'});
+      await plugin.flush();
+
+      expect(allEvents().length, equals(1));
+    });
+
+    test('a user switch through the SDK reports the new user', () async {
+      // The shape an app actually hits: one SDK, one plugin, setAttributes()
+      // after a login. Without identity in the key the second evaluation is
+      // dropped, and the new user never appears in the ingested data at all.
+      final plugin = makePlugin();
+      final sdk = await (GBSDKBuilderApp(
+        apiKey: _clientKey,
+        hostURL: _hostURL,
+        attributes: const {'id': 'user-1'},
+        client: const MockNetworkClient(),
+        growthBookTrackingCallBack: (_) {},
+        backgroundSync: false,
+      )..addPlugin(plugin))
+          .initialize();
+
+      sdk.feature('onboarding');
+      sdk.setAttributes({'id': 'user-2'});
+      sdk.feature('onboarding');
+      await plugin.flush();
+
+      // `id` is promoted to device_id by the payload builder.
+      final featureEvents = allEvents()
+          .where((e) => (e as Map)['event_name'] == 'Feature Evaluated')
+          .toList();
+      expect(featureEvents.length, equals(2));
+      expect(featureEvents.map((e) => (e as Map)['device_id']).toSet(),
+          equals({'user-1', 'user-2'}));
+    });
+
+    test('an exposure stays deduped per bucketing unit, not per attribute',
+        () async {
+      // Experiments carry hashAttribute and hashValue in the event itself, so
+      // their identity is already the bucketing unit. Keying them on the full
+      // attribute map instead would re-report one assignment every time any
+      // unrelated attribute moved.
+      final plugin = makePlugin();
+      final experiment = GBExperiment(key: 'exp-a', variations: [0, 1]);
+      final result = GBExperimentResult(
+        inExperiment: true,
+        variationID: 1,
+        key: '1',
+        hashAttribute: 'company_id',
+        hashValue: 'acme',
+      );
+
+      plugin.onExperimentViewed(
+          experiment, result, {'company_id': 'acme', 'id': 'user-1'});
+      plugin.onExperimentViewed(
+          experiment, result, {'company_id': 'acme', 'id': 'user-2'});
       await plugin.flush();
 
       expect(allEvents().length, equals(1));
