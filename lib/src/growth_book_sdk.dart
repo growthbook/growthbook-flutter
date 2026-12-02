@@ -284,6 +284,8 @@ class GrowthBookSDK extends FeaturesFlowDelegate {
   /// }
   /// ```
   Future<void> dispose() {
+    final client = _baseClient;
+    if (client is DioClient) client.closeSseConnection();
     return _pluginRegistry.close();
   }
 
