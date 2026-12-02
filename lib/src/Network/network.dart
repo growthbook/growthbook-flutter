@@ -1,8 +1,11 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:developer';
+import 'dart:io' show HttpException, SocketException;
 import 'dart:math' show Random, min;
 
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:growthbook_sdk_flutter/src/Network/lru_etag_cache.dart';
 import 'package:growthbook_sdk_flutter/src/Network/sse_event_transformer.dart';
 
@@ -33,12 +36,17 @@ abstract class BaseClient {
 }
 
 class DioClient extends BaseClient {
-  DioClient({Future<void> Function(Duration)? waitBeforeSseRetry})
-      : _dio = Dio(),
+  DioClient({
+    @visibleForTesting Future<void> Function(Duration)? waitBeforeSseRetry,
+  })  : _dio = Dio(),
         _waitBeforeSseRetry = waitBeforeSseRetry ?? Future<void>.delayed;
 
   final Future<void> Function(Duration) _waitBeforeSseRetry;
   final Random _retryRandom = Random();
+
+  bool _sseClosed = false;
+  CancelToken? _sseCancelToken;
+  StreamSubscription<dynamic>? _sseSubscription;
 
   final Dio _dio;
 
@@ -48,6 +56,17 @@ class DioClient extends BaseClient {
   final LruEtagCache _etagCache = LruEtagCache(maxSize: 100);
 
   final _featuresRegex = RegExp(r'.*/api/features/[^/]+');
+
+  /// Closes the SSE stream and stops any pending reconnect attempt.
+  ///
+  /// The client does not open or reconnect SSE streams afterwards.
+  void closeSseConnection() {
+    _sseClosed = true;
+    _sseCancelToken?.cancel('SSE connection closed');
+    _sseCancelToken = null;
+    _sseSubscription?.cancel();
+    _sseSubscription = null;
+  }
 
   Future<void> listenAndRetry({
     required String url,
@@ -68,19 +87,29 @@ class DioClient extends BaseClient {
     required bool retryOnFailure,
   }) async {
     var retryDelayMs = 1000;
-    while (true) {
+    while (!_sseClosed) {
       try {
         log('Establishing SSE connection to: $url');
+        final cancelToken = _sseCancelToken = CancelToken();
         final resp = await _dio.get(
           url,
           options: Options(responseType: ResponseType.stream),
+          cancelToken: cancelToken,
         );
+        // Once the stream is open, closing cancels its subscription instead.
+        _sseCancelToken = null;
 
         final data = resp.data;
-        final statusCode = resp.statusCode;
+
+        if (_sseClosed) {
+          if (data is ResponseBody) {
+            unawaited(data.stream.listen(null).cancel());
+          }
+          return;
+        }
 
         if (data is ResponseBody) {
-          data.stream
+          _sseSubscription = data.stream
               .cast<List<int>>()
               .transform(const Utf8Decoder())
               .transform(const SseEventTransformer())
@@ -110,8 +139,8 @@ class DioClient extends BaseClient {
               onError(e, s);
             },
             onDone: () async {
-              log('SSE connection closed with status: $statusCode');
-              if (statusCode != null && shouldReconnect(statusCode)) {
+              log('SSE connection closed');
+              if (!_sseClosed) {
                 log('Attempting to reconnect SSE...');
                 await _listenAndRetry(
                   url: url,
@@ -125,6 +154,7 @@ class DioClient extends BaseClient {
         }
         return;
       } catch (error, stackTrace) {
+        if (_sseClosed) return;
         if (!retryOnFailure || !_isTransientSseError(error)) {
           log('SSE connection error: $error');
           onError(error, stackTrace);
@@ -132,8 +162,10 @@ class DioClient extends BaseClient {
         }
         final jitteredDelay =
             (retryDelayMs * (1 + _retryRandom.nextDouble())).round();
-        await _waitBeforeSseRetry(
-            Duration(milliseconds: min(60000, jitteredDelay)));
+        final delay = Duration(milliseconds: min(60000, jitteredDelay));
+        log('SSE reconnect failed: $error; '
+            'retrying in ${delay.inMilliseconds}ms');
+        await _waitBeforeSseRetry(delay);
         retryDelayMs = min(60000, retryDelayMs * 2);
       }
     }
@@ -146,6 +178,10 @@ class DioClient extends BaseClient {
         error.type == DioExceptionType.connectionTimeout ||
         error.type == DioExceptionType.sendTimeout ||
         error.type == DioExceptionType.receiveTimeout ||
+        (error.type == DioExceptionType.unknown &&
+            (error.error is SocketException || error.error is HttpException)) ||
+        status == 408 ||
+        status == 429 ||
         (status != null && status >= 500 && status < 600);
   }
 
