@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -25,16 +26,41 @@ DioException _status(int code) {
 
 void main() {
   group('fetchRetryDelay', () {
+    Random noJitter() => _FixedRandom(0);
+
     test('starts at one second and doubles', () {
-      expect([for (var a = 1; a <= 5; a++) fetchRetryDelay(a).inSeconds],
-          [1, 2, 4, 8, 16]);
+      expect([
+        for (var a = 1; a <= 5; a++)
+          fetchRetryDelay(a, random: noJitter()).inSeconds
+      ], [
+        1,
+        2,
+        4,
+        8,
+        16
+      ]);
+    });
+
+    test('spreads the delay by up to the delay itself', () {
+      expect(fetchRetryDelay(3, random: _FixedRandom(0.5)),
+          const Duration(seconds: 6));
+      expect(fetchRetryDelay(3, random: _FixedRandom(1)),
+          const Duration(seconds: 8));
     });
 
     test('is capped at a minute and does not overflow', () {
       for (final attempt in [7, 31, 64, 1000000]) {
-        expect(fetchRetryDelay(attempt), maxFetchRetryDelay,
-            reason: 'attempt $attempt');
+        for (final jitter in [0.0, 1.0]) {
+          expect(fetchRetryDelay(attempt, random: _FixedRandom(jitter)),
+              maxFetchRetryDelay,
+              reason: 'attempt $attempt, jitter $jitter');
+        }
       }
+    });
+
+    test('jitter does not push a delay past the cap', () {
+      // 32 s base, spread to 64 s, which is over the one-minute cap.
+      expect(fetchRetryDelay(6, random: _FixedRandom(1)), maxFetchRetryDelay);
     });
   });
 
@@ -285,4 +311,19 @@ void main() {
       });
     });
   });
+}
+
+class _FixedRandom implements Random {
+  _FixedRandom(this.value);
+
+  final double value;
+
+  @override
+  double nextDouble() => value;
+
+  @override
+  bool nextBool() => false;
+
+  @override
+  int nextInt(int max) => 0;
 }

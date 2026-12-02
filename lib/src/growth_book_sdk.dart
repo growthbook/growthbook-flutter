@@ -565,8 +565,8 @@ class GrowthBookSDK extends FeaturesFlowDelegate {
   /// Unlike the refresh that follows TTL expiry, this always issues a request,
   /// even when the cached features are still fresh. If it fails for a reason
   /// that may pass - a timeout, a dropped connection, a 5xx - it is retried in
-  /// the background up to five times, 1 s apart and doubling; the
-  /// returned future completes after the first attempt.
+  /// the background up to five times, starting about 1 s apart and doubling,
+  /// with jitter; the returned future completes after the first attempt.
   Future<void> refresh() => _fetchWithRetry(force: true);
 
   Map<String, GBExperimentResult> getAllResults() {

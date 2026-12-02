@@ -426,7 +426,8 @@ await sdk.refresh();
 ```
 
 A failed fetch from `initialize()`, `refresh()`, the TTL refresh or a remote-eval round is retried in
-the background with exponential backoff: 1 s, 2 s, 4 s, 8 s, 16 s, at most five retries. The call
+the background with exponential backoff: about 1 s, 2 s, 4 s, 8 s, 16 s, at most five retries. Each
+delay is spread by up to 100% so that many devices failing together do not retry in lockstep. The call
 itself returns after the first attempt, so `initialize()` is never held up by the backoff, and the
 cached or inline features stay in use meanwhile. A retry that succeeds updates the features and
 calls the refresh handlers as usual.

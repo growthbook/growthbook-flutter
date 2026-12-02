@@ -12,22 +12,29 @@ const int maxFetchRetries = 5;
 /// Longest wait between two retries.
 const Duration maxFetchRetryDelay = Duration(seconds: 60);
 
-/// Wait before the first retry. Doubles per attempt: 1, 2, 4, 8, 16 s.
+/// Base wait before the first retry. Doubles per attempt: 1, 2, 4, 8, 16 s,
+/// before jitter.
 ///
 /// Mutable only so tests can run a whole retry chain in milliseconds.
 @visibleForTesting
 Duration fetchRetryInitialDelay = const Duration(seconds: 1);
 
 /// Delay before retry number [attempt], counting from 1.
-Duration fetchRetryDelay(int attempt) {
+///
+/// The base delay doubles per attempt and is then spread by up to 100%, so
+/// devices that failed together, such as during a deployment, do not retry
+/// in lockstep. The result never exceeds [maxFetchRetryDelay].
+Duration fetchRetryDelay(int attempt, {Random? random}) {
   // Beyond 2^30 the doubling is pointless: the cap has taken over long before,
   // and shifting further would overflow on the web's 32-bit ints.
   final exponent = min(max(attempt - 1, 0), 30);
   final initial = fetchRetryInitialDelay;
-  return initial.inMicroseconds >
-          (maxFetchRetryDelay.inMicroseconds >> exponent)
-      ? maxFetchRetryDelay
-      : initial * (1 << exponent);
+  final base =
+      initial.inMicroseconds > (maxFetchRetryDelay.inMicroseconds >> exponent)
+          ? maxFetchRetryDelay
+          : initial * (1 << exponent);
+  final jittered = base * (1 + (random ?? Random()).nextDouble());
+  return jittered > maxFetchRetryDelay ? maxFetchRetryDelay : jittered;
 }
 
 /// Whether repeating a failed fetch has any chance of succeeding.
