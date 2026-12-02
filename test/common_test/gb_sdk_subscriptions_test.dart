@@ -50,6 +50,41 @@ void main() {
         expect(results.containsKey('exp-a'), isTrue);
         expect(results.containsKey('exp-b'), isTrue);
       });
+
+      test('an entry carries the experiment alongside its result', () async {
+        // The point of the accessor: answering "which experiments is this user
+        // in" used to need a second lookup for the definition.
+        final sdk = await buildSdk();
+        final experiment = GBExperiment(
+          key: 'exp-pair',
+          variations: const ['control', 'treatment'],
+        );
+        final result = sdk.run(experiment);
+
+        final assignment = sdk.getAllResults()['exp-pair'];
+
+        expect(assignment, isNotNull);
+        expect(assignment!.experiment.key, 'exp-pair');
+        expect(assignment.experiment.variations, ['control', 'treatment']);
+        expect(assignment.experimentResult.variationID, result.variationID);
+        expect(assignment.experimentResult.value, result.value);
+      });
+
+      test('the returned map is a snapshot that cannot be written back',
+          () async {
+        final sdk = await buildSdk();
+        sdk.run(GBExperiment(key: 'exp-snapshot', variations: [0, 1]));
+
+        final first = sdk.getAllResults();
+        expect(() => first.remove('exp-snapshot'), throwsUnsupportedError);
+
+        // A later evaluation must not reach back into a map already handed out.
+        sdk.run(GBExperiment(key: 'exp-later', variations: [0, 1]));
+
+        expect(first.keys, ['exp-snapshot']);
+        expect(sdk.getAllResults().keys,
+            containsAll(['exp-snapshot', 'exp-later']));
+      });
     });
 
     // -------------------------------------------------------------------------
@@ -119,9 +154,9 @@ void main() {
     });
 
     // -------------------------------------------------------------------------
-    // fireSubscriptions — deduplication logic
+    // Subscription deduplication
     // -------------------------------------------------------------------------
-    group('fireSubscriptions', () {
+    group('subscription deduplication', () {
       test('does not re-fire when same experiment produces identical result',
           () async {
         final sdk = await buildSdk();
