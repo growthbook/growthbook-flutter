@@ -6,8 +6,11 @@ import 'package:growthbook_sdk_flutter/growthbook_sdk_flutter.dart';
 import 'package:growthbook_sdk_flutter/src/Evaluator/experiment_helper.dart';
 import 'package:growthbook_sdk_flutter/src/Model/remote_eval_model.dart';
 import 'package:growthbook_sdk_flutter/src/MultiUserMode/Model/evaluation_context.dart';
+import 'package:growthbook_sdk_flutter/src/MultiUserMode/Model/user_context.dart';
 import 'package:growthbook_sdk_flutter/src/Utils/crypto.dart';
+import 'package:growthbook_sdk_flutter/src/Utils/js_json.dart';
 import 'package:growthbook_sdk_flutter/src/Utils/logger.dart';
+import 'package:growthbook_sdk_flutter/src/Utils/subscriber_list.dart';
 
 typedef VoidCallback = void Function();
 
@@ -201,6 +204,28 @@ class GrowthBookSDK extends FeaturesFlowDelegate {
 
   Map<String, AssignedExperiment> assigned = {};
 
+  final SubscriberList<GBFeatureUsageCallback> _featureUsageSubscribers =
+      SubscriberList('feature usage');
+
+  final SubscriberList<GBCustomEventCallback> _customEventSubscribers =
+      SubscriberList('custom event');
+
+  /// The attributes that tell one user from another for feature usage: the
+  /// standard identifiers, as in the Swift SDK. `session_id` and `page_id`
+  /// change within a session, so they are left out.
+  static const _featureUsageIdentityAttributes = [
+    'id',
+    'user_id',
+    'device_id',
+    'anonymous_id',
+  ];
+
+  /// The last value reported per feature key, and for which user. Kept with or
+  /// without subscribers, so one that subscribes later hears the next change
+  /// rather than every value already in use. Outlives evaluation context
+  /// rebuilds, like [_experimentHelper].
+  final Map<String, _FeatureUsage> _lastFeatureUsage = {};
+
   /// The complete data regarding features & attributes etc.
   GBContext get context => _context;
 
@@ -235,7 +260,17 @@ class GrowthBookSDK extends FeaturesFlowDelegate {
   /// ```dart
   /// sdk.logEvent('Checkout Completed', {'total': 42.0});
   /// ```
+  ///
+  /// Also delivered to [subscribeCustomEvents] subscribers, before the
+  /// plugins, as in the JS SDK.
   void logEvent(String eventName, [Map<String, dynamic>? properties]) {
+    // A read-only copy rather than the caller's map: a subscriber cannot
+    // add or remove the properties the plugins are about to receive, and one
+    // that keeps the map sees this event even if the app reuses its own map
+    // for the next. Shallow, like JS's `Readonly`: nested values are shared.
+    final Map<String, dynamic> snapshot =
+        properties == null ? const {} : Map.unmodifiable(properties);
+    _customEventSubscribers.notify((callback) => callback(eventName, snapshot));
     _pluginRegistry.logEvent(eventName, properties, _context.attributes);
   }
 
@@ -283,7 +318,12 @@ class GrowthBookSDK extends FeaturesFlowDelegate {
   ///   await sdk.dispose();
   /// }
   /// ```
+  ///
+  /// Also drops every [subscribeFeatureUsage] and [subscribeCustomEvents]
+  /// subscriber, so nothing reaches them afterwards.
   Future<void> dispose() {
+    _featureUsageSubscribers.clear();
+    _customEventSubscribers.clear();
     return _pluginRegistry.close();
   }
 
@@ -373,8 +413,128 @@ class GrowthBookSDK extends FeaturesFlowDelegate {
     };
   }
 
+  /// Removes every [subscribe] callback. Feature-usage and custom-event
+  /// subscribers are not affected; call the function their `subscribe…` call
+  /// returned to remove one.
   void clearSubscriptions() {
     subscriptions.clear();
+  }
+
+  /// Calls [callback] when a feature read returns something other than what
+  /// was last reported for that feature: a different value, or the same
+  /// value for a different user. Not on every read. Returns a function that
+  /// removes the subscription.
+  ///
+  /// Covers [feature], [evalFeature] and [isOn]. Features read only as a
+  /// prerequisite of another are not reported, and nothing is replayed: a
+  /// subscriber that arrives late hears the next change, not the values
+  /// already in use.
+  ///
+  /// "This user" means the attributes `id`, `user_id`, `device_id` and
+  /// `anonymous_id`, so after [setAttributes] switches user, the new user's
+  /// first read is reported even with the same value. The JS SDK dedupes by
+  /// feature key alone; this follows the Swift SDK. Values are compared as
+  /// JSON, the way the JS SDK compares them. Treat `result.value` as
+  /// read-only: it is the payload's own object, and a change made to it in
+  /// place is not seen as a new value.
+  ///
+  /// Unlike [GBSDKBuilderApp.setFeatureUsageCallback] and plugins, which see
+  /// every evaluation, subscribers see changes only, and any number of them
+  /// can be added at runtime. A subscriber that throws is logged and does not
+  /// affect the read or the other subscribers.
+  ///
+  /// ```dart
+  /// final unsubscribe = sdk.subscribeFeatureUsage((key, result) {
+  ///   sessionReplay.tag(key, result.value);
+  /// });
+  /// // later
+  /// unsubscribe();
+  /// ```
+  void Function() subscribeFeatureUsage(GBFeatureUsageCallback callback) {
+    return _featureUsageSubscribers.add(callback);
+  }
+
+  /// Calls [callback] with the name and properties of every [logEvent] call.
+  /// Events the SDK raises itself, exposures and feature evaluations, do not
+  /// reach it. Returns a function that removes the subscription.
+  ///
+  /// The properties are a read-only copy, empty when [logEvent] got none;
+  /// nested maps and lists are not copied. A
+  /// subscriber that throws is logged and does not stop the other
+  /// subscribers or the plugins.
+  void Function() subscribeCustomEvents(GBCustomEventCallback callback) {
+    return _customEventSubscribers.add(callback);
+  }
+
+  /// Reports a top-level read of [id] to feature-usage subscribers when its
+  /// value is new for the current user. Recorded even without subscribers;
+  /// see [_lastFeatureUsage].
+  ///
+  /// Runs on every read, subscribers or not, so the common case of an
+  /// unchanged value for the same user is kept cheap: the evaluator hands
+  /// back the payload's own value object, so the same object as last time
+  /// needs no encoding. A different object, such as after a refresh, is
+  /// compared as JSON. Encoding a large JSON value on every read instead made
+  /// a read several hundred times slower.
+  void _reportFeatureUsage(String id, GBFeatureResult result) {
+    final identity = _featureUsageIdentity();
+    final value = result.value;
+    final last = _lastFeatureUsage[id];
+    String? encoded;
+    if (last != null && last.identity == identity) {
+      if (identical(last.value, value) && last.encoded != null) return;
+      encoded = _encodeFeatureUsageValue(value);
+      // A value that will not encode cannot be compared, so it is reported
+      // on every read rather than risk never reporting a change.
+      if (encoded != null && encoded == last.encoded) {
+        // Same value in a new object: remember the object so the next read
+        // takes the fast path. Updated in place, since a delivery in
+        // progress checks the record's identity.
+        last.value = value;
+        return;
+      }
+    } else {
+      encoded = _encodeFeatureUsageValue(value);
+    }
+    final record = _FeatureUsage(identity, value, encoded);
+    _lastFeatureUsage[id] = record;
+    _featureUsageSubscribers.notify(
+      (callback) => callback(id, result),
+      // A subscriber that reads the feature again under new attributes
+      // records and delivers the newer value itself; the old one must not
+      // reach the subscribers after it.
+      stillCurrent: () => identical(_lastFeatureUsage[id], record),
+    );
+  }
+
+  /// Built once per evaluation context: every attribute change goes through
+  /// [_updateEvaluationContext], which makes a new [UserContext].
+  String _featureUsageIdentity() {
+    final userContext = _evaluationContext.userContext;
+    if (identical(userContext, _featureUsageIdentityFor)) {
+      return _featureUsageIdentityValue;
+    }
+    final attributes = userContext.attributes ?? const {};
+    _featureUsageIdentityFor = userContext;
+    // Encoded rather than joined, so no attribute value can be read as a
+    // separator (`id: 'a&user_id=b'` against `id: 'a', user_id: 'b'`).
+    // Values go through toString, so `1` and `'1'` are one user, as they
+    // are for hashing.
+    return _featureUsageIdentityValue = jsonEncode({
+      for (final key in _featureUsageIdentityAttributes)
+        if (attributes[key] != null) key: attributes[key].toString(),
+    });
+  }
+
+  UserContext? _featureUsageIdentityFor;
+  String _featureUsageIdentityValue = '';
+
+  static String? _encodeFeatureUsageValue(dynamic value) {
+    try {
+      return jsJsonEncode(value);
+    } catch (_) {
+      return null;
+    }
   }
 
   GBFeatureResult feature(String id) {
@@ -387,6 +547,9 @@ class GrowthBookSDK extends FeaturesFlowDelegate {
     // shared GBContext so the next _updateEvaluationContext() preserves them.
     _context.stickyBucketAssignmentDocs =
         _evaluationContext.userContext.stickyBucketAssignmentDocs;
+    // Last, so a subscriber that reads or changes anything sees the SDK
+    // state this read left behind.
+    _reportFeatureUsage(id, result);
     return result;
   }
 
@@ -600,6 +763,7 @@ class GrowthBookSDK extends FeaturesFlowDelegate {
     _notifyFeatureEvaluated(id, result);
     _context.stickyBucketAssignmentDocs =
         _evaluationContext.userContext.stickyBucketAssignmentDocs;
+    _reportFeatureUsage(id, result);
     return result;
   }
 
@@ -632,4 +796,15 @@ class GrowthBookSDK extends FeaturesFlowDelegate {
       _refreshHandlerV2?.call(true, null);
     }
   }
+}
+
+/// What was last reported for one feature: for which user, the value object
+/// the read returned, and that value encoded as JSON (null when it would not
+/// encode).
+class _FeatureUsage {
+  _FeatureUsage(this.identity, this.value, this.encoded);
+
+  final String identity;
+  dynamic value;
+  final String? encoded;
 }
