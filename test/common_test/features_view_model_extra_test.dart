@@ -19,7 +19,9 @@ class _ThrowingDelegate extends DataSourceMock {
 
 void main() {
   group('FeatureViewModel — additional coverage', () {
-    const testHostURL = '<HOST URL>';
+    // A real URL: connectBackgroundSync does not open a stream to a host
+    // that is not an http(s) URL. MockNetworkClient never dials it.
+    const testHostURL = 'https://example.growthbook.io';
     const testApiKey = '<SOME KEY>';
     const attr = <String, String>{};
 

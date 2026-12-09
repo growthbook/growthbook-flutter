@@ -18,6 +18,15 @@ abstract class FeaturesFlowDelegate {
       {required SavedGroupsValues savedGroups, required bool isRemote});
   void savedGroupsFetchFailed(
       {required GBError? error, required bool isRemote});
+
+  /// The background stream (`backgroundSync`) reported [error].
+  ///
+  /// Defaults to [featuresFetchFailed] with `isRemote: true`, which is how
+  /// stream errors were reported before, so an existing subclass keeps its
+  /// behaviour. [GrowthBookSDK] overrides it: a stream error is never an
+  /// initialization failure.
+  void streamingFailed({required GBError? error}) =>
+      featuresFetchFailed(error: error, isRemote: true);
 }
 
 class FeatureDataSource {
