@@ -121,6 +121,20 @@ class Crypto implements CryptoProtocol {
       String encryptedString, String encryptionKey) {
     return _decryptString(encryptedString, encryptionKey);
   }
+
+  /// Decrypts an `encryptedInterleavings` payload section. Null when it can't
+  /// be decrypted or isn't a JSON object. Not on [CryptoProtocol], so apps
+  /// implementing it keep compiling.
+  Map<String, dynamic>? getInterleavingsFromEncrypted(
+      String encryptedString, String encryptionKey) {
+    try {
+      return _decryptString(encryptedString, encryptionKey);
+    } catch (e) {
+      // _decryptString lets malformed base64 through
+      logger.e('Error decrypting interleavings: ${e.runtimeType}');
+      return null;
+    }
+  }
 }
 
 class CryptoError implements Exception {

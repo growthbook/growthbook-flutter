@@ -22,6 +22,10 @@ class PluginRegistry {
   /// app asked the SDK to shut down.
   bool _isClosed = false;
 
+  /// Whether no plugin is registered. Plugins needn't record custom events,
+  /// so this only tells whether there is anything to ask.
+  bool get isEmpty => _plugins.isEmpty;
+
   void initialize(String clientKey) {
     if (_isClosed) return;
     for (final plugin in _plugins) {

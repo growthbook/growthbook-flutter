@@ -11,6 +11,8 @@ class FeaturedDataModel {
     required this.encryptedFeatures,
     this.savedGroups,
     this.encryptedSavedGroups,
+    this.interleavings,
+    this.encryptedInterleavings,
   });
 
   @GBFeaturesConverter()
@@ -22,8 +24,23 @@ class FeaturedDataModel {
 
   final String? encryptedSavedGroups;
 
+  /// Interleaving experiment definitions, keyed by experiment key. Kept as
+  /// raw JSON and parsed leniently on use, so a section that doesn't fit
+  /// never fails the payload it came with: anything but an object reads as
+  /// none.
+  @JsonKey(fromJson: _objectOrNull)
+  final Map<String, dynamic>? interleavings;
+
+  @JsonKey(fromJson: _stringOrNull)
+  final String? encryptedInterleavings;
+
   factory FeaturedDataModel.fromJson(Map<String, dynamic> json) =>
       _$FeaturedDataModelFromJson(json);
 
   Map<String, dynamic> toJson() => _$FeaturedDataModelToJson(this);
 }
+
+Map<String, dynamic>? _objectOrNull(Object? json) =>
+    json is Map<String, dynamic> ? json : null;
+
+String? _stringOrNull(Object? json) => json is String ? json : null;

@@ -11,6 +11,10 @@ class Constant {
 
   static String savedGroupsCache = 'savedGroupCache';
 
+  /// The payload's interleaving definitions, stored as they arrived: as the
+  /// encrypted string when they came encrypted.
+  static const String interleavingsCache = 'interleavingsCache';
+
   /// Attribute holding the ids of the remote saved groups the user is in.
   /// Internal attributes start with `__gb_`, matching GrowthBook's back end.
   static const String remoteGroupIdsAttribute = '__gb_remoteGroupIds';
