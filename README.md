@@ -696,7 +696,7 @@ stopUsage(); // when the screen or service goes away
 | `subscribeFeatureUsage` | `feature`, `evalFeature` or `isOn` returns something other than what was last reported for that feature: a new value, or the same value for a different user. Not on every read; prerequisite reads are not reported, and nothing is replayed to a late subscriber |
 | `subscribeCustomEvents` | The app calls `logEvent` (not for exposures or evaluations). Properties are a read-only, shallow copy |
 
-"This user" for feature usage means the `id`, `user_id`, `device_id` and `anonymous_id` attributes, so after `setAttributes` switches user, the new user's first read is reported even with the same value. Unlike `setFeatureUsageCallback` and plugins, which see every evaluation, `subscribeFeatureUsage` sees changes only. A throwing subscriber is logged and affects nothing else. `dispose()` drops the feature-usage and custom-event subscribers.
+"This user" for feature usage means the `id`, `user_id`, `device_id` and `anonymous_id` attributes, so after `setAttributes` switches user, the new user's first read is reported even with the same value. Unlike `setFeatureUsageCallback` and plugins, which see every evaluation, `subscribeFeatureUsage` sees changes only. Feature-usage subscribers get a read-only copy of the value, so they cannot change what the app reads. A throwing subscriber is logged and affects nothing else. `dispose()` drops all three kinds of subscriber, and a subscription made after it does nothing.
 
 ---
 

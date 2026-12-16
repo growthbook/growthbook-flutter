@@ -13,9 +13,15 @@ class SubscriberList<T extends Function> {
 
   final List<_Subscriber<T>> _entries = [];
 
+  bool _closed = false;
+
+  bool get isEmpty => _entries.isEmpty;
+
   /// Registers [callback] and returns a function that removes it. Calling
-  /// the remover again, or after [clear], does nothing.
+  /// the remover again, or after [close], does nothing. After [close] the
+  /// callback is not registered at all.
   void Function() add(T callback) {
+    if (_closed) return () {};
     final entry = _Subscriber(callback);
     _entries.add(entry);
     return () {
@@ -24,7 +30,10 @@ class SubscriberList<T extends Function> {
     };
   }
 
-  void clear() {
+  /// Removes every subscriber and refuses new ones, for an owner that has
+  /// been disposed.
+  void close() {
+    _closed = true;
     for (final entry in _entries) {
       entry.removed = true;
     }

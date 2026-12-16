@@ -93,6 +93,45 @@ Future<GrowthBookSDK> _makeSDK({
 }
 
 void main() {
+  group('subscribeFeatureUsage safeguards', () {
+    test('a user switched by changing the attribute map in place is reported',
+        () async {
+      final sdk = await _makeSDK();
+      final attributes = <String, dynamic>{'id': 'user-a'};
+      sdk.setAttributes(attributes);
+      final seen = <String>[];
+      sdk.subscribeFeatureUsage((key, _) => seen.add(key));
+
+      sdk.evalFeature('flag');
+      attributes['id'] = 'user-b';
+      sdk.evalFeature('flag');
+
+      expect(seen, ['flag', 'flag']);
+    });
+
+    test('a subscriber cannot change the value the app reads', () async {
+      final sdk = await _makeSDK();
+      Object? error;
+      Map<String, dynamic>? seen;
+      sdk.subscribeFeatureUsage((_, result) {
+        seen = result.value as Map<String, dynamic>;
+        try {
+          seen!['beta'] = 5;
+        } catch (e) {
+          error = e;
+        }
+        result.value = 'replaced';
+      });
+
+      final read = sdk.evalFeature('obj');
+
+      expect(error, isA<UnsupportedError>());
+      expect(seen, {'beta': 1});
+      expect(read.value, {'beta': 1});
+      expect(sdk.evalFeature('obj').value, {'beta': 1});
+    });
+  });
+
   group('subscribeFeatureUsage', () {
     test('reports a value once, and a changed value once more', () async {
       final sdk = await _makeSDK();
@@ -438,6 +477,26 @@ void main() {
 
       expect(usage, 0);
       expect(events, 0);
+    });
+
+    test('dispose() also drops subscribe(), and later subscriptions do nothing',
+        () async {
+      final sdk = await _makeSDK();
+      var runs = 0;
+      sdk.subscribe((_, __) => runs++);
+
+      await sdk.dispose();
+      var afterDispose = 0;
+      sdk.subscribe((_, __) => afterDispose++);
+      sdk.subscribeFeatureUsage((_, __) => afterDispose++);
+      sdk.subscribeCustomEvents((_, __) => afterDispose++);
+      sdk.run(GBExperiment(key: 'exp', variations: const [0, 1]));
+      sdk.evalFeature('flag');
+      sdk.logEvent('Checkout Completed');
+
+      expect(runs, 0);
+      expect(afterDispose, 0);
+      expect(sdk.subscriptions, isEmpty);
     });
 
     test('clearSubscriptions() leaves these subscribers alone', () async {

@@ -210,6 +210,9 @@ class GrowthBookSDK extends FeaturesFlowDelegate {
   final SubscriberList<GBCustomEventCallback> _customEventSubscribers =
       SubscriberList('custom event');
 
+  /// Set by [dispose], after which subscribing registers nothing.
+  bool _disposed = false;
+
   /// The attributes that tell one user from another for feature usage: the
   /// standard identifiers, as in the Swift SDK. `session_id` and `page_id`
   /// change within a session, so they are left out.
@@ -268,9 +271,12 @@ class GrowthBookSDK extends FeaturesFlowDelegate {
     // add or remove the properties the plugins are about to receive, and one
     // that keeps the map sees this event even if the app reuses its own map
     // for the next. Shallow, like JS's `Readonly`: nested values are shared.
-    final Map<String, dynamic> snapshot =
-        properties == null ? const {} : Map.unmodifiable(properties);
-    _customEventSubscribers.notify((callback) => callback(eventName, snapshot));
+    if (!_customEventSubscribers.isEmpty) {
+      final Map<String, dynamic> snapshot =
+          properties == null ? const {} : Map.unmodifiable(properties);
+      _customEventSubscribers
+          .notify((callback) => callback(eventName, snapshot));
+    }
     _pluginRegistry.logEvent(eventName, properties, _context.attributes);
   }
 
@@ -319,11 +325,15 @@ class GrowthBookSDK extends FeaturesFlowDelegate {
   /// }
   /// ```
   ///
-  /// Also drops every [subscribeFeatureUsage] and [subscribeCustomEvents]
-  /// subscriber, so nothing reaches them afterwards.
+  /// Also drops every [subscribe], [subscribeFeatureUsage] and
+  /// [subscribeCustomEvents] subscriber, so nothing reaches them afterwards,
+  /// as the JS SDK's `destroy()` does. A subscription made after this
+  /// registers nothing.
   Future<void> dispose() {
-    _featureUsageSubscribers.clear();
-    _customEventSubscribers.clear();
+    _disposed = true;
+    subscriptions.clear();
+    _featureUsageSubscribers.close();
+    _customEventSubscribers.close();
     return _pluginRegistry.close();
   }
 
@@ -407,6 +417,7 @@ class GrowthBookSDK extends FeaturesFlowDelegate {
   }
 
   Function subscribe(ExperimentRunCallback callback) {
+    if (_disposed) return () {};
     subscriptions.add(callback);
     return () {
       subscriptions.remove(callback);
@@ -434,9 +445,9 @@ class GrowthBookSDK extends FeaturesFlowDelegate {
   /// `anonymous_id`, so after [setAttributes] switches user, the new user's
   /// first read is reported even with the same value. The JS SDK dedupes by
   /// feature key alone; this follows the Swift SDK. Values are compared as
-  /// JSON, the way the JS SDK compares them. Treat `result.value` as
-  /// read-only: it is the payload's own object, and a change made to it in
-  /// place is not seen as a new value.
+  /// JSON, the way the JS SDK compares them. Subscribers get a result of
+  /// their own whose value is a read-only copy, so none can change the
+  /// feature for the app or for each other.
   ///
   /// Unlike [GBSDKBuilderApp.setFeatureUsageCallback] and plugins, which see
   /// every evaluation, subscribers see changes only, and any number of them
@@ -498,8 +509,10 @@ class GrowthBookSDK extends FeaturesFlowDelegate {
     }
     final record = _FeatureUsage(identity, value, encoded);
     _lastFeatureUsage[id] = record;
+    if (_featureUsageSubscribers.isEmpty) return;
+    final delivered = _readOnlyFeatureResult(result);
     _featureUsageSubscribers.notify(
-      (callback) => callback(id, result),
+      (callback) => callback(id, delivered),
       // A subscriber that reads the feature again under new attributes
       // records and delivers the newer value itself; the old one must not
       // reach the subscribers after it.
@@ -507,27 +520,63 @@ class GrowthBookSDK extends FeaturesFlowDelegate {
     );
   }
 
-  /// Built once per evaluation context: every attribute change goes through
-  /// [_updateEvaluationContext], which makes a new [UserContext].
+  /// Re-encoded only when one of the identity attributes changes. Compared by
+  /// value rather than by [UserContext]: the context shares the app's
+  /// attribute map, so `sdk.context.attributes!['id'] = …` switches user
+  /// without making a new one.
   String _featureUsageIdentity() {
-    final userContext = _evaluationContext.userContext;
-    if (identical(userContext, _featureUsageIdentityFor)) {
-      return _featureUsageIdentityValue;
+    final attributes = _evaluationContext.userContext.attributes ?? const {};
+    const keys = _featureUsageIdentityAttributes;
+    final cached = _featureUsageIdentityValues;
+    var unchanged = cached != null;
+    for (var i = 0; unchanged && i < keys.length; i++) {
+      unchanged = cached![i] == attributes[keys[i]];
     }
-    final attributes = userContext.attributes ?? const {};
-    _featureUsageIdentityFor = userContext;
+    if (unchanged) return _featureUsageIdentityValue;
+    _featureUsageIdentityValues = [for (final key in keys) attributes[key]];
     // Encoded rather than joined, so no attribute value can be read as a
     // separator (`id: 'a&user_id=b'` against `id: 'a', user_id: 'b'`).
     // Values go through toString, so `1` and `'1'` are one user, as they
     // are for hashing.
     return _featureUsageIdentityValue = jsonEncode({
-      for (final key in _featureUsageIdentityAttributes)
+      for (final key in keys)
         if (attributes[key] != null) key: attributes[key].toString(),
     });
   }
 
-  UserContext? _featureUsageIdentityFor;
+  List<dynamic>? _featureUsageIdentityValues;
   String _featureUsageIdentityValue = '';
+
+  /// What subscribers receive: a result of their own whose value is a
+  /// read-only deep copy. The value is otherwise the payload's own object,
+  /// so a subscriber changing it would change the feature for every later
+  /// read without anyone being told. Built only when a change is delivered,
+  /// not on every read. The experiment objects are shared.
+  static GBFeatureResult _readOnlyFeatureResult(GBFeatureResult result) {
+    return GBFeatureResult(
+      value: _readOnlyValue(result.value),
+      on: result.on,
+      off: result.off,
+      source: result.source,
+      experiment: result.experiment,
+      experimentResult: result.experimentResult,
+      ruleId: result.ruleId,
+    );
+  }
+
+  static dynamic _readOnlyValue(dynamic value) {
+    // Map<String, dynamic> kept as such, so a subscriber's cast still works.
+    if (value is Map<String, dynamic>) {
+      return Map<String, dynamic>.unmodifiable(
+          value.map((k, v) => MapEntry(k, _readOnlyValue(v))));
+    }
+    if (value is Map) {
+      return Map.unmodifiable(
+          value.map((k, v) => MapEntry(k, _readOnlyValue(v))));
+    }
+    if (value is List) return List.unmodifiable(value.map(_readOnlyValue));
+    return value;
+  }
 
   static String? _encodeFeatureUsageValue(dynamic value) {
     try {
