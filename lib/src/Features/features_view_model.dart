@@ -30,6 +30,12 @@ class FeatureViewModel {
   final int ttlSeconds;
   int? _expiresAt;
 
+  /// When a refresh triggered by reading a feature may next run after a
+  /// failed fetch. A failed fetch leaves the cache expired, so without this
+  /// every read would refetch from a host that is down, and report each
+  /// failure, until it came back.
+  int? _backgroundRetryAt;
+
   final bool _isWeb;
 
   /// Reasons already warned about, so each is logged once per instance
@@ -149,6 +155,7 @@ class FeatureViewModel {
 
       completer.complete();
     } catch (e, s) {
+      _deferBackgroundRefresh();
       completer.completeError(e, s);
       delegate.featuresFetchFailed(
         error: GBError(error: e, stackTrace: s.toString()),
@@ -181,6 +188,8 @@ class FeatureViewModel {
     // Refresh TTL on success or 304 Not Modified (null means server confirmed cache is still valid)
     if (success != false) {
       refreshExpiresAt();
+    } else {
+      _deferBackgroundRefresh();
     }
     // Only notify delegate of 304 if there was a valid cached payload to confirm.
     // Without an existing cache, 304 is meaningless — callers must not treat it as success.
@@ -212,6 +221,8 @@ class FeatureViewModel {
     }
     if (success) {
       refreshExpiresAt();
+    } else {
+      _deferBackgroundRefresh();
     }
   }
 
@@ -419,8 +430,25 @@ class FeatureViewModel {
   }
 
   void refreshExpiresAt() {
-    _expiresAt = (DateTime.now().millisecondsSinceEpoch ~/ 1000) + ttlSeconds;
+    _expiresAt = _nowSeconds() + ttlSeconds;
+    _backgroundRetryAt = null;
   }
+
+  /// A failed fetch waits a cache lifetime before a read retries it, as a
+  /// successful one would. An explicit refresh is not held back.
+  void _deferBackgroundRefresh() {
+    _backgroundRetryAt = _nowSeconds() + ttlSeconds;
+  }
+
+  /// Whether reading a feature should start a refresh: the cache has
+  /// expired and no failed fetch is waiting out its delay.
+  bool isBackgroundRefreshDue() {
+    if (!isCacheExpired()) return false;
+    final retryAt = _backgroundRetryAt;
+    return retryAt == null || _nowSeconds() >= retryAt;
+  }
+
+  int _nowSeconds() => DateTime.now().millisecondsSinceEpoch ~/ 1000;
 
   bool isCacheExpired() {
     if (_expiresAt == null) return true;

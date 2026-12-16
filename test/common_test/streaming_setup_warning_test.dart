@@ -315,14 +315,21 @@ void main() {
   group('GrowthBookSDK against a host without streaming', () {
     late HttpServer server;
     var featureFetches = 0;
+    var featuresDown = false;
 
     setUp(() async {
       _useRealHttp();
       featureFetches = 0;
+      featuresDown = false;
       server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
       server.listen((request) async {
         if (request.uri.path.startsWith('/api/features/')) {
           featureFetches++;
+          if (featuresDown) {
+            request.response.statusCode = 503;
+            await request.response.close();
+            return;
+          }
           request.response
             ..headers.contentType = ContentType.json
             ..write(jsonEncode({
@@ -391,6 +398,26 @@ void main() {
 
       expect(featureFetches, greaterThan(before),
           reason: 'with streaming inactive, an expired cache is refreshed');
+    });
+
+    test('a failed refresh is not retried on every read', () async {
+      featuresDown = true;
+      final initFailures = <GBError?>[];
+      final sdk = await build(onInitializationFailure: initFailures.add);
+      for (var i = 0; i < 50 && initFailures.isEmpty; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      expect(initFailures, hasLength(1));
+      final before = featureFetches;
+
+      for (var i = 0; i < 5; i++) {
+        sdk.feature('flag');
+        await Future<void>.delayed(const Duration(milliseconds: 40));
+      }
+
+      expect(featureFetches, before,
+          reason: 'a failed fetch waits ttlSeconds before a read retries it');
+      expect(initFailures, hasLength(1));
     });
   });
 }

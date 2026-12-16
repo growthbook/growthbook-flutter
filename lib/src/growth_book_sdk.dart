@@ -406,7 +406,7 @@ class GrowthBookSDK extends FeaturesFlowDelegate {
     // backgroundSync were off, instead of never updating them.
     final streaming =
         _context.backgroundSync && !_featureViewModel.streamingInactive;
-    if (!streaming && _featureViewModel.isCacheExpired()) {
+    if (!streaming && _featureViewModel.isBackgroundRefreshDue()) {
       // Fire and forget - don't block feature evaluation
 
       if (_context.remoteEval) {
