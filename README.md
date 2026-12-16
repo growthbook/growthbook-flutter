@@ -672,6 +672,32 @@ class MyAnalyticsPlugin extends GrowthBookPlugin {
 
 > ⚠️ Plugin errors are isolated per plugin — a throw in one plugin's callback does not affect other plugins or SDK evaluation. If you need stronger delivery guarantees than best-effort batching, implement retry/requeue with bounded storage inside your plugin's `close()` method.
 
+#### Subscribing without a plugin
+
+Plugins are fixed when the SDK is built. Three streams can also be subscribed to at runtime; each call returns a function that removes the subscription.
+
+```dart
+final stopUsage = sdk.subscribeFeatureUsage((key, result) {
+  sessionReplay.tag(key, result.value);
+});
+final stopEvents = sdk.subscribeCustomEvents((name, properties) {
+  analytics.track(name, properties);
+});
+final stopAssignments = sdk.subscribe((experiment, result) {
+  print('${experiment.key}: ${result.variationID}');
+});
+
+stopUsage(); // when the screen or service goes away
+```
+
+| Method | Called when |
+| --- | --- |
+| `subscribe` | `run()` returns an assignment that is new or changed for that experiment. Experiments reached through feature rules are not reported |
+| `subscribeFeatureUsage` | `feature`, `evalFeature` or `isOn` returns something other than what was last reported for that feature: a new value, or the same value for a different user. Not on every read; prerequisite reads are not reported, and nothing is replayed to a late subscriber |
+| `subscribeCustomEvents` | The app calls `logEvent` (not for exposures or evaluations). Properties are a read-only, shallow copy |
+
+"This user" for feature usage means the `id`, `user_id`, `device_id` and `anonymous_id` attributes, so after `setAttributes` switches user, the new user's first read is reported even with the same value. Unlike `setFeatureUsageCallback` and plugins, which see every evaluation, `subscribeFeatureUsage` sees changes only. Feature-usage subscribers get a read-only copy of the value, so they cannot change what the app reads. A throwing subscriber is logged and affects nothing else. `dispose()` drops all three kinds of subscriber, and a subscription made after it does nothing.
+
 ---
 
 ## 💡 Examples

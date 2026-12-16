@@ -65,6 +65,11 @@ typedef ExperimentRunCallback = void Function(GBExperiment, GBExperimentResult);
 
 typedef GBFeatureUsageCallback = void Function(String, GBFeatureResult);
 
+/// Receives an event the app logged through `GrowthBookSDK.logEvent`: its
+/// name and its properties, empty when none were given.
+typedef GBCustomEventCallback = void Function(
+    String eventName, Map<String, dynamic> properties);
+
 typedef SavedGroupsValues = Map<String, dynamic>;
 
 /// GrowthBook Error Class to handle any error / exception scenario
