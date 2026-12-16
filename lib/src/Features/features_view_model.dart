@@ -1,14 +1,15 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:developer';
-import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
 import 'package:growthbook_sdk_flutter/growthbook_sdk_flutter.dart';
 import 'package:growthbook_sdk_flutter/src/Cache/caching_manager.dart';
+import 'package:growthbook_sdk_flutter/src/Features/streaming_status.dart';
 import 'package:growthbook_sdk_flutter/src/Model/remote_eval_model.dart';
 import 'package:growthbook_sdk_flutter/src/Utils/crypto.dart';
 import 'package:growthbook_sdk_flutter/src/Utils/feature_url_builder.dart';
+import 'package:growthbook_sdk_flutter/src/Utils/logger.dart';
 
 import 'gb_features_converter.dart';
 
@@ -19,7 +20,8 @@ class FeatureViewModel {
     required this.encryptionKey,
     this.backgroundSync,
     this.ttlSeconds = 60,
-  });
+    @visibleForTesting bool? isWeb,
+  }) : _isWeb = isWeb ?? kIsWeb;
 
   final FeaturesFlowDelegate delegate;
   final FeatureDataSource source;
@@ -28,23 +30,80 @@ class FeatureViewModel {
   final int ttlSeconds;
   int? _expiresAt;
 
+  /// When a refresh triggered by reading a feature may next run after a
+  /// failed fetch. A failed fetch leaves the cache expired, so without this
+  /// every read would refetch from a host that is down, and report each
+  /// failure, until it came back.
+  int? _backgroundRetryAt;
+
+  final bool _isWeb;
+
+  /// Reasons already warned about, so each is logged once per instance
+  /// rather than on every reconnect, as in the JS SDK.
+  final Set<String> _streamingWarnings = {};
+
+  /// Whether `backgroundSync` asked for a stream that could not start or has
+  /// stopped for good. The SDK then refreshes features on read once the
+  /// cache expires, as it does without `backgroundSync`, rather than serving
+  /// the first payload forever.
+  bool get streamingInactive => _streamingInactive;
+  bool _streamingInactive = false;
+
   final CachingManager manager = CachingManager();
   final utf8Encoder = const Utf8Encoder();
   final utf8Decoder = const Utf8Decoder();
 
   Completer<void>? _ongoingFetch;
 
+  /// Opens the feature stream, or warns why it cannot.
+  ///
+  /// A stream that cannot start used to leave the SDK serving its first
+  /// payload for good with nothing in the log, or, on the web, with nothing
+  /// at all. Each such case now logs a warning through the SDK logger, so
+  /// `GrowthBookSDK.setLogLevel` applies.
   Future<void> connectBackgroundSync() async {
+    final problem = streamingSetupProblem(
+      apiKey: source.context.apiKey,
+      hostUrl: source.context.hostURL,
+      isWebDioClient: _isWeb && source.client is DioClient,
+    );
+    if (problem != null) {
+      _warnStreamingUnavailable(problem);
+      return;
+    }
     await source.fetchFeatures(
       featureRefreshStrategy: FeatureRefreshStrategy.SERVER_SENT_EVENTS,
       (data) async {
-        await prepareFeaturesData(data);
+        await prepareFeaturesData(data, fromStream: true);
       },
-      (e, s) => delegate.featuresFetchFailed(
-        error: GBError(error: e, stackTrace: s.toString()),
-        isRemote: true,
-      ),
+      (e, s) {
+        final stopped = streamingStoppedReason(e);
+        if (stopped != null) _warnStreamingUnavailable(stopped);
+        delegate.streamingFailed(
+          error: GBError(error: e, stackTrace: s.toString()),
+        );
+      },
     );
+  }
+
+  void _warnStreamingUnavailable(String reason) {
+    _streamingInactive = true;
+    if (!_streamingWarnings.add(reason)) return;
+    // Worded after the JS SDK's warning.
+    logger.w('Streaming is enabled, but not active: $reason. Features will '
+        'be refreshed when read after the cache expires instead.');
+  }
+
+  /// Reports a payload that could not be applied. One that came over the
+  /// stream goes to [FeaturesFlowDelegate.streamingFailed], since it is no
+  /// more an initialization failure than the stream's own errors.
+  void _reportPayloadFailure(GBError error,
+      {required bool isRemote, required bool fromStream}) {
+    if (fromStream) {
+      delegate.streamingFailed(error: error);
+    } else {
+      delegate.featuresFetchFailed(error: error, isRemote: isRemote);
+    }
   }
 
   Future<void> fetchFeatures(String? apiUrl,
@@ -96,6 +155,7 @@ class FeatureViewModel {
 
       completer.complete();
     } catch (e, s) {
+      _deferBackgroundRefresh();
       completer.completeError(e, s);
       delegate.featuresFetchFailed(
         error: GBError(error: e, stackTrace: s.toString()),
@@ -128,6 +188,8 @@ class FeatureViewModel {
     // Refresh TTL on success or 304 Not Modified (null means server confirmed cache is still valid)
     if (success != false) {
       refreshExpiresAt();
+    } else {
+      _deferBackgroundRefresh();
     }
     // Only notify delegate of 304 if there was a valid cached payload to confirm.
     // Without an existing cache, 304 is meaningless — callers must not treat it as success.
@@ -159,6 +221,8 @@ class FeatureViewModel {
     }
     if (success) {
       refreshExpiresAt();
+    } else {
+      _deferBackgroundRefresh();
     }
   }
 
@@ -192,22 +256,26 @@ class FeatureViewModel {
     }
   }
 
-  Future<bool> prepareFeaturesData(FeaturedDataModel data) async {
+  /// [fromStream] marks a payload that arrived over the stream, so a
+  /// failure to apply it is reported as a stream failure.
+  Future<bool> prepareFeaturesData(FeaturedDataModel data,
+      {bool fromStream = false}) async {
     try {
       // If both features and encryptedFeatures are null, log JSON as null
       if (data.features == null && data.encryptedFeatures == null) {
         log("JSON is null.");
         return false;
       } else {
-        return await handleValidFeatures(data);
+        return await handleValidFeatures(data, fromStream: fromStream);
       }
     } catch (e, s) {
-      handleException(e, s);
+      handleException(e, s, fromStream: fromStream);
       return false;
     }
   }
 
-  Future<bool> handleValidFeatures(FeaturedDataModel data) async {
+  Future<bool> handleValidFeatures(FeaturedDataModel data,
+      {bool fromStream = false}) async {
     if (data.features != null && data.encryptedFeatures == null) {
       // Handle non-encrypted features
       await delegate.featuresAPIModelSuccessfully(data);
@@ -241,19 +309,22 @@ class FeatureViewModel {
       var isHandleEncryptedSavedGroups = true;
 
       if (data.encryptedFeatures != null) {
-        isHandleEncryptedFeatures =
-            handleEncryptedFeatures(data.encryptedFeatures!);
+        isHandleEncryptedFeatures = handleEncryptedFeatures(
+            data.encryptedFeatures!,
+            fromStream: fromStream);
       }
 
       if (data.encryptedSavedGroups != null) {
-        isHandleEncryptedSavedGroups =
-            handleEncryptedSavedGroups(data.encryptedSavedGroups!);
+        isHandleEncryptedSavedGroups = handleEncryptedSavedGroups(
+            data.encryptedSavedGroups!,
+            fromStream: fromStream);
       }
       return isHandleEncryptedFeatures && isHandleEncryptedSavedGroups;
     }
   }
 
-  bool handleEncryptedFeatures(String encryptedFeatures) {
+  bool handleEncryptedFeatures(String encryptedFeatures,
+      {bool fromStream = false}) {
     if (encryptedFeatures.isEmpty) {
       logError("Failed to parse encrypted data.");
       return false;
@@ -285,15 +356,17 @@ class FeatureViewModel {
         return false;
       }
     } catch (e, s) {
-      delegate.featuresFetchFailed(
-        error: GBError(error: e, stackTrace: s.toString()),
+      _reportPayloadFailure(
+        GBError(error: e, stackTrace: s.toString()),
         isRemote: true,
+        fromStream: fromStream,
       );
       return false;
     }
   }
 
-  bool handleEncryptedSavedGroups(String encryptedSavedGroups) {
+  bool handleEncryptedSavedGroups(String encryptedSavedGroups,
+      {bool fromStream = false}) {
     if (encryptedSavedGroups.isEmpty) {
       logError("Failed to parse encrypted data.");
       return false;
@@ -326,18 +399,21 @@ class FeatureViewModel {
         return false;
       }
     } catch (e, s) {
-      delegate.savedGroupsFetchFailed(
-        error: GBError(error: e, stackTrace: s.toString()),
-        isRemote: false,
-      );
+      final error = GBError(error: e, stackTrace: s.toString());
+      if (fromStream) {
+        delegate.streamingFailed(error: error);
+      } else {
+        delegate.savedGroupsFetchFailed(error: error, isRemote: false);
+      }
       return false;
     }
   }
 
-  void handleException(dynamic e, dynamic s) {
-    delegate.featuresFetchFailed(
-      error: GBError(error: e, stackTrace: s.toString()),
+  void handleException(dynamic e, dynamic s, {bool fromStream = false}) {
+    _reportPayloadFailure(
+      GBError(error: e, stackTrace: s.toString()),
       isRemote: false,
+      fromStream: fromStream,
     );
   }
 
@@ -354,8 +430,25 @@ class FeatureViewModel {
   }
 
   void refreshExpiresAt() {
-    _expiresAt = (DateTime.now().millisecondsSinceEpoch ~/ 1000) + ttlSeconds;
+    _expiresAt = _nowSeconds() + ttlSeconds;
+    _backgroundRetryAt = null;
   }
+
+  /// A failed fetch waits a cache lifetime before a read retries it, as a
+  /// successful one would. An explicit refresh is not held back.
+  void _deferBackgroundRefresh() {
+    _backgroundRetryAt = _nowSeconds() + ttlSeconds;
+  }
+
+  /// Whether reading a feature should start a refresh: the cache has
+  /// expired and no failed fetch is waiting out its delay.
+  bool isBackgroundRefreshDue() {
+    if (!isCacheExpired()) return false;
+    final retryAt = _backgroundRetryAt;
+    return retryAt == null || _nowSeconds() >= retryAt;
+  }
+
+  int _nowSeconds() => DateTime.now().millisecondsSinceEpoch ~/ 1000;
 
   bool isCacheExpired() {
     if (_expiresAt == null) return true;

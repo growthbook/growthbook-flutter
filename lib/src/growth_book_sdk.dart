@@ -307,6 +307,17 @@ class GrowthBookSDK extends FeaturesFlowDelegate {
     _refreshHandlerV2?.call(true, null);
   }
 
+  /// A stream error goes to the refresh handlers only. The stream is opened
+  /// before the first fetch completes, so its errors can arrive either side
+  /// of initialization, and reporting them as an initialization failure told
+  /// apps initialization had failed while the fetched features were being
+  /// served.
+  @override
+  void streamingFailed({required GBError? error}) {
+    _refreshHandler?.call(false);
+    _refreshHandlerV2?.call(false, error);
+  }
+
   @override
   void featuresFetchFailed({required GBError? error, required bool isRemote}) {
     _onInitializationFailure?.call(error);
@@ -391,7 +402,11 @@ class GrowthBookSDK extends FeaturesFlowDelegate {
   }
 
   void _triggerBackgroundRefreshIfNeeded() {
-    if (!_context.backgroundSync && _featureViewModel.isCacheExpired()) {
+    // A stream that could not start leaves features to this path, as if
+    // backgroundSync were off, instead of never updating them.
+    final streaming =
+        _context.backgroundSync && !_featureViewModel.streamingInactive;
+    if (!streaming && _featureViewModel.isBackgroundRefreshDue()) {
       // Fire and forget - don't block feature evaluation
 
       if (_context.remoteEval) {
