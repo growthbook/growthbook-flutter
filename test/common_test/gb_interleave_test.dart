@@ -281,6 +281,22 @@ void main() {
       expect(sdk.getInterleaveRankersForKey(_key), hasLength(2));
     });
 
+    test('the features cache does not carry a copy of them', () async {
+      await _sdk(
+          PayloadClient({
+            ..._payload(),
+            'encryptedInterleavings': _encrypt(_interleavings()),
+          }),
+          encryptionKey: _encryptionKey);
+
+      final cached =
+          await CachingManager().getContent(fileName: Constant.featureCache);
+      final json = jsonDecode(utf8.decode(cached!)) as Map<String, dynamic>;
+      expect(json, contains('features'));
+      expect(json, isNot(contains('interleavings')));
+      expect(json, isNot(contains('encryptedInterleavings')));
+    });
+
     test('a payload without interleavings clears the cached ones', () async {
       final client = PayloadClient(_payload());
       final sdk = await _sdk(client);

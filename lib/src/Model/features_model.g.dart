@@ -26,8 +26,6 @@ Map<String, dynamic> _$FeaturedDataModelToJson(FeaturedDataModel instance) =>
       'encryptedFeatures': instance.encryptedFeatures,
       'savedGroups': instance.savedGroups,
       'encryptedSavedGroups': instance.encryptedSavedGroups,
-      'interleavings': instance.interleavings,
-      'encryptedInterleavings': instance.encryptedInterleavings,
     };
 
 Value? _$JsonConverterFromJson<Json, Value>(

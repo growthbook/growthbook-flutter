@@ -28,10 +28,13 @@ class FeaturedDataModel {
   /// raw JSON and parsed leniently on use, so a section that doesn't fit
   /// never fails the payload it came with: anything but an object reads as
   /// none.
-  @JsonKey(fromJson: _objectOrNull)
+  ///
+  /// Left out of [toJson], which caches the features: the definitions have
+  /// their own cache file, which a payload without them empties.
+  @JsonKey(fromJson: _objectOrNull, includeToJson: false)
   final Map<String, dynamic>? interleavings;
 
-  @JsonKey(fromJson: _stringOrNull)
+  @JsonKey(fromJson: _stringOrNull, includeToJson: false)
   final String? encryptedInterleavings;
 
   factory FeaturedDataModel.fromJson(Map<String, dynamic> json) =>
