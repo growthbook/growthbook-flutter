@@ -683,5 +683,128 @@ void main() {
         expect(capturedError, isNotNull);
       });
     });
+
+    // -----------------------------------------------------------------------
+    // requestTimeout
+    // -----------------------------------------------------------------------
+    group('requestTimeout', () {
+      const timeout = Duration(seconds: 7);
+
+      DioClient recording(List<RequestOptions> seen) {
+        final c = DioClient(requestTimeout: timeout);
+        c.client.httpClientAdapter = _MockAdapter((options) async {
+          seen.add(options);
+          return ResponseBody.fromString('{}', 200, headers: {
+            'content-type': ['application/json']
+          });
+        });
+        return c;
+      }
+
+      test('defaults to 30 seconds', () {
+        expect(DioClient().requestTimeout, const Duration(seconds: 30));
+        expect(DioClient().client.options.connectTimeout,
+            const Duration(seconds: 30));
+      });
+
+      test('bounds connect and response wait of a features GET', () async {
+        final seen = <RequestOptions>[];
+        await recording(seen)
+            .consumeGetRequest('http://test.com/x', (_) async {}, (_, __) {});
+
+        expect(seen.single.connectTimeout, timeout);
+        expect(seen.single.receiveTimeout, timeout);
+      });
+
+      test('bounds connect, send and response wait of a remote-eval POST',
+          () async {
+        final seen = <RequestOptions>[];
+        await recording(seen).consumePostRequest(
+            'http://test.com/x', {'a': 1}, (_) async {}, (_, __) {});
+
+        expect(seen.single.connectTimeout, timeout);
+        expect(seen.single.sendTimeout, timeout);
+        expect(seen.single.receiveTimeout, timeout);
+      });
+
+      Future<RequestOptions> sseRequest(DioClient c) async {
+        final seen = <RequestOptions>[];
+        c.client.httpClientAdapter = _MockAdapter((options) async {
+          seen.add(options);
+          throw DioException(
+              requestOptions: options, type: DioExceptionType.cancel);
+        });
+        await c.consumeSseConnections(
+            'http://test.com/sse', (_) async {}, (_, __) {});
+        return seen.single;
+      }
+
+      test('bounds only the connect of an SSE stream', () async {
+        final sse = await sseRequest(DioClient(requestTimeout: timeout));
+
+        expect(sse.connectTimeout, timeout);
+        expect(sse.receiveTimeout, isNull);
+        expect(sse.cancelToken, isNotNull, reason: 'header deadline');
+      });
+
+      test('leaves the SSE stream unbounded on the web', () async {
+        final sse =
+            await sseRequest(DioClient(requestTimeout: timeout, isWeb: true));
+
+        // dio_web_adapter turns connectTimeout into xhr.timeout, which would
+        // abort a healthy stream.
+        expect(sse.connectTimeout, isNull);
+      });
+
+      for (final isWeb in [false, true]) {
+        test(
+            'headers that arrive late ${isWeb ? 'do not fail' : 'fail'} an SSE '
+            'stream ${isWeb ? 'on the web' : 'natively'}', () async {
+          final c = DioClient(
+              requestTimeout: const Duration(milliseconds: 50), isWeb: isWeb);
+          c.client.httpClientAdapter = _MockAdapter((options) async {
+            await Future<void>.delayed(const Duration(milliseconds: 250));
+            return ResponseBody(StreamController<Uint8List>().stream, 200);
+          });
+          final errors = <Object>[];
+          final scope = SseScope();
+          await scope.run(() => c.consumeSseConnections('http://test.com/sse',
+              (_) async {}, (error, _) => errors.add(error)));
+          scope.close();
+
+          expect(errors, hasLength(isWeb ? 0 : 1));
+        });
+      }
+
+      test('still bounds a features GET on the web', () async {
+        final seen = <RequestOptions>[];
+        final c = DioClient(requestTimeout: timeout, isWeb: true);
+        c.client.httpClientAdapter = _MockAdapter((options) async {
+          seen.add(options);
+          return ResponseBody.fromString('{}', 200, headers: {
+            'content-type': ['application/json']
+          });
+        });
+        await c.consumeGetRequest(
+            'http://test.com/x', (_) async {}, (_, __) {});
+
+        expect(seen.single.receiveTimeout, timeout);
+        expect(seen.single.cancelToken, isNotNull);
+      });
+
+      test('Duration.zero disables the limit', () {
+        final c = DioClient(requestTimeout: Duration.zero);
+        expect(c.client.options.connectTimeout, Duration.zero);
+      });
+
+      test('rejects a negative duration', () {
+        expect(() => DioClient(requestTimeout: const Duration(seconds: -1)),
+            throwsArgumentError);
+        expect(
+            () => DioClient(
+                requestTimeout: const Duration(seconds: -1), isWeb: true),
+            throwsArgumentError);
+      });
+    });
   });
 }

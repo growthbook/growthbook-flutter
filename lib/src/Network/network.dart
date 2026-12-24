@@ -5,7 +5,7 @@ import 'dart:io' show HandshakeException, HttpException, SocketException;
 import 'dart:math' show Random, min;
 
 import 'package:dio/dio.dart';
-import 'package:flutter/foundation.dart' show visibleForTesting;
+import 'package:flutter/foundation.dart' show kIsWeb, visibleForTesting;
 import 'package:growthbook_sdk_flutter/src/Network/lru_etag_cache.dart';
 import 'package:growthbook_sdk_flutter/src/Network/sse_event_transformer.dart';
 import 'package:growthbook_sdk_flutter/src/Network/sse_scope.dart';
@@ -37,15 +37,87 @@ abstract class BaseClient {
 }
 
 class DioClient extends BaseClient {
+  /// Creates a client whose features and remote-eval requests give up after
+  /// [requestTimeout].
+  ///
+  /// The limit is a total budget for each features GET and remote-eval POST:
+  /// connecting, sending and receiving the whole body must fit in it, so a
+  /// server that keeps trickling bytes is cut off as well as a silent one. On
+  /// expiry the request is cancelled and fails with a
+  /// [DioExceptionType.receiveTimeout].
+  ///
+  /// The SSE stream is bounded only until its response headers arrive: once
+  /// open it may legitimately stay silent for a long time. On the web the
+  /// stream gets no limit at all, because the browser adapter only completes
+  /// the request when the connection closes.
+  ///
+  /// Pass [Duration.zero] to wait indefinitely; a negative value throws an
+  /// [ArgumentError].
   DioClient({
+    this.requestTimeout = defaultRequestTimeout,
+    @visibleForTesting bool isWeb = kIsWeb,
     @visibleForTesting Future<void> Function(Duration)? waitBeforeSseRetry,
-  })  : _dio = Dio(),
-        _waitBeforeSseRetry = waitBeforeSseRetry;
+  })  : _isWeb = isWeb,
+        _waitBeforeSseRetry = waitBeforeSseRetry,
+        _dio = Dio(BaseOptions(
+          // On the web the adapter folds connectTimeout into xhr.timeout,
+          // which caps the whole XHR and would abort the SSE stream.
+          connectTimeout: isWeb ? null : _checked(requestTimeout),
+        )) {
+    if (isWeb) _checked(requestTimeout);
+  }
+
+  /// Matches the network round limit of the Kotlin SDK.
+  static const Duration defaultRequestTimeout = Duration(seconds: 30);
+
+  final Duration requestTimeout;
+
+  final bool _isWeb;
 
   final Future<void> Function(Duration)? _waitBeforeSseRetry;
   final Random _retryRandom = Random();
 
   final Dio _dio;
+
+  static Duration _checked(Duration timeout) {
+    if (timeout.isNegative) {
+      throw ArgumentError.value(
+          timeout, 'requestTimeout', 'must not be negative');
+    }
+    return timeout;
+  }
+
+  /// Runs [send] with a [CancelToken] that fires after [requestTimeout], and
+  /// reports the expiry as a receive timeout rather than a cancellation.
+  ///
+  /// Pass [cancelToken] when something else has to cancel the request too; that
+  /// cancellation is reported as is.
+  Future<Response<T>> _withDeadline<T>(
+    Future<Response<T>> Function(CancelToken cancelToken) send, {
+    CancelToken? cancelToken,
+  }) async {
+    final token = cancelToken ?? CancelToken();
+    if (requestTimeout == Duration.zero) return send(token);
+    var expired = false;
+    final deadline = Timer(requestTimeout, () {
+      if (token.isCancelled) return;
+      expired = true;
+      token.cancel();
+    });
+    try {
+      return await send(token);
+    } on DioException catch (e) {
+      if (e.type == DioExceptionType.cancel && expired) {
+        throw DioException.receiveTimeout(
+          timeout: requestTimeout,
+          requestOptions: e.requestOptions,
+        );
+      }
+      rethrow;
+    } finally {
+      deadline.cancel();
+    }
+  }
 
   Dio get client => _dio;
   String? lastKnownId;
@@ -80,11 +152,16 @@ class DioClient extends BaseClient {
       final removeRequestCloser = scope.addCloser(cancelToken.cancel);
       try {
         log('Establishing SSE connection to: $url');
-        final resp = await _dio.get(
-          url,
-          options: Options(responseType: ResponseType.stream),
-          cancelToken: cancelToken,
-        );
+        Future<Response<dynamic>> send(CancelToken cancelToken) => _dio.get(
+              url,
+              options: Options(responseType: ResponseType.stream),
+              cancelToken: cancelToken,
+            );
+        // The future completes when the headers arrive, so the deadline bounds
+        // only the wait for them. On the web it would complete at close instead.
+        final resp = _isWeb
+            ? await send(cancelToken)
+            : await _withDeadline(send, cancelToken: cancelToken);
 
         final data = resp.data;
 
@@ -241,15 +318,17 @@ class DioClient extends BaseClient {
         headers["Cache-Control"] = "max-age=3600";
       }
 
-      final response = await _dio.get(
-        url,
-        options: Options(
-          headers: headers,
-          validateStatus: (status) =>
-              status != null &&
-              ((status >= 200 && status < 300) || status == 304),
-        ),
-      );
+      final response = await _withDeadline((cancelToken) => _dio.get(
+            url,
+            cancelToken: cancelToken,
+            options: Options(
+              headers: headers,
+              receiveTimeout: requestTimeout,
+              validateStatus: (status) =>
+                  status != null &&
+                  ((status >= 200 && status < 300) || status == 304),
+            ),
+          ));
 
       final newEtag = response.headers.value("etag");
       if (newEtag != null && _featuresRegex.hasMatch(url)) {
@@ -302,16 +381,19 @@ class DioClient extends BaseClient {
     OnError onError,
   ) async {
     try {
-      Response response = await _dio.post(
-        baseUrl,
-        data: params,
-        options: Options(
-          headers: {
-            'Content-Type': 'application/json',
-            'Accept': 'application/json',
-          },
-        ),
-      );
+      Response response = await _withDeadline((cancelToken) => _dio.post(
+            baseUrl,
+            data: params,
+            cancelToken: cancelToken,
+            options: Options(
+              headers: {
+                'Content-Type': 'application/json',
+                'Accept': 'application/json',
+              },
+              sendTimeout: requestTimeout,
+              receiveTimeout: requestTimeout,
+            ),
+          ));
       await onSuccess(response.data);
     } catch (e, s) {
       onError(e, s);
