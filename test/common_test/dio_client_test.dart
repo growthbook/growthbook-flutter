@@ -486,6 +486,27 @@ void main() {
         });
       }
 
+      test('sends the caller headers on every reconnect and retry', () async {
+        final sent = <Object?>[];
+        final finished = Completer<void>();
+        final statuses = [200, 503, 503, 200, 401];
+        final c = DioClient(waitBeforeSseRetry: (_) async {});
+        c.client.httpClientAdapter = _MockAdapter((options) async {
+          sent.add(options.headers['X-Proxy-Auth']);
+          return ResponseBody.fromString('', statuses[sent.length - 1]);
+        });
+
+        await c.consumeSseConnections(
+          'http://test.com/sse',
+          (_) async {},
+          (_, __) => finished.complete(),
+          headers: {'X-Proxy-Auth': 'synthetic'},
+        );
+
+        await finished.future.timeout(const Duration(seconds: 5));
+        expect(sent, List.filled(statuses.length, 'synthetic'));
+      });
+
       test('does not retry when the initial connection fails', () async {
         var calls = 0;
         var waits = 0;
