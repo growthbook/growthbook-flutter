@@ -1,9 +1,14 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:developer';
+import 'dart:io' show HandshakeException, HttpException, SocketException;
+import 'dart:math' show Random, min;
 
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:growthbook_sdk_flutter/src/Network/lru_etag_cache.dart';
 import 'package:growthbook_sdk_flutter/src/Network/sse_event_transformer.dart';
+import 'package:growthbook_sdk_flutter/src/Network/sse_scope.dart';
 import 'package:growthbook_sdk_flutter/src/Utils/log_redaction.dart';
 
 typedef OnSuccess = Future<void> Function(Map<String, dynamic> onSuccess);
@@ -36,7 +41,13 @@ abstract class BaseClient {
 }
 
 class DioClient extends BaseClient {
-  DioClient() : _dio = Dio();
+  DioClient({
+    @visibleForTesting Future<void> Function(Duration)? waitBeforeSseRetry,
+  })  : _dio = Dio(),
+        _waitBeforeSseRetry = waitBeforeSseRetry;
+
+  final Future<void> Function(Duration)? _waitBeforeSseRetry;
+  final Random _retryRandom = Random();
 
   final Dio _dio;
 
@@ -51,77 +62,180 @@ class DioClient extends BaseClient {
     required String url,
     required OnSuccess onSuccess,
     required OnError onError,
-  }) async {
-    try {
-      log('Establishing SSE connection to: ${redactUrl(url)}');
-      final resp = await _dio.get(
-        url,
-        options: Options(responseType: ResponseType.stream),
+  }) =>
+      _listenAndRetry(
+        url: url,
+        onSuccess: onSuccess,
+        onError: onError,
+        retryOnFailure: false,
+        scope: SseScope.current ?? SseScope(),
       );
 
-      final data = resp.data;
-      final statusCode = resp.statusCode;
-
-      if (data is ResponseBody) {
-        data.stream
-            .cast<List<int>>()
-            .transform(const Utf8Decoder())
-            .transform(const SseEventTransformer())
-            .listen(
-          (sseModel) async {
-            log('SSE event received: ${sseModel.name}');
-            if (sseModel.name == "features-updated" &&
-                lastKnownId != sseModel.id) {
-              // Sent instead of "features" when the payload cannot be shared,
-              // e.g. by a proxy for a remote-evaluation connection. Like the
-              // JS SDK, treat it as a request to fetch the features again.
-              lastKnownId = sseModel.id;
-              try {
-                await onSuccess(<String, dynamic>{});
-              } catch (e, s) {
-                onError(e, s);
-              }
-              return;
-            }
-            if (sseModel.name == "features" && lastKnownId != sseModel.id) {
-              final data = sseModel.data;
-              if (data == null || data.isEmpty) return;
-              try {
-                final decoded = jsonDecode(data);
-                if (decoded is! Map<String, dynamic>) {
-                  onError(
-                    FormatException('SSE payload is not a JSON object', data),
-                    StackTrace.current,
-                  );
-                  return;
-                }
-                lastKnownId = sseModel.id;
-                await onSuccess(decoded);
-              } catch (e, s) {
-                onError(e, s);
-              }
-            }
-          },
-          onError: (dynamic e, dynamic s) async {
-            onError(e, s);
-          },
-          onDone: () async {
-            log('SSE connection closed with status: $statusCode');
-            if (statusCode != null && shouldReconnect(statusCode)) {
-              log('Attempting to reconnect SSE...');
-              await listenAndRetry(
-                url: url,
-                onError: onError,
-                onSuccess: onSuccess,
-              );
-            }
-          },
+  Future<void> _listenAndRetry({
+    required String url,
+    required OnSuccess onSuccess,
+    required OnError onError,
+    required bool retryOnFailure,
+    required SseScope scope,
+  }) async {
+    var retryDelayMs = 1000;
+    while (!scope.isClosed) {
+      final cancelToken = CancelToken();
+      final removeRequestCloser = scope.addCloser(cancelToken.cancel);
+      try {
+        log('Establishing SSE connection to: ${redactUrl(url)}');
+        final resp = await _dio.get(
+          url,
+          options: Options(responseType: ResponseType.stream),
+          cancelToken: cancelToken,
         );
+
+        final data = resp.data;
+
+        if (scope.isClosed) {
+          if (data is ResponseBody) {
+            unawaited(data.stream.listen(null).cancel());
+          }
+          return;
+        }
+
+        if (data is ResponseBody) {
+          void Function()? removeStreamCloser;
+          // The request is done with; only the stream needs closing from here.
+          removeRequestCloser();
+          final subscription = data.stream
+              .cast<List<int>>()
+              .transform(const Utf8Decoder())
+              .transform(const SseEventTransformer())
+              .listen(
+            (sseModel) async {
+              log('SSE event received: ${sseModel.name}');
+              if (sseModel.name == "features-updated" &&
+                  lastKnownId != sseModel.id) {
+                // Sent instead of "features" when the payload cannot be shared,
+                // e.g. by a proxy for a remote-evaluation connection. Like the
+                // JS SDK, treat it as a request to fetch the features again.
+                if (scope.isClosed) return;
+                lastKnownId = sseModel.id;
+                try {
+                  await onSuccess(<String, dynamic>{});
+                } catch (e, s) {
+                  onError(e, s);
+                }
+                return;
+              }
+              if (sseModel.name == "features" && lastKnownId != sseModel.id) {
+                final data = sseModel.data;
+                if (data == null || data.isEmpty) return;
+                try {
+                  final decoded = jsonDecode(data);
+                  if (decoded is! Map<String, dynamic>) {
+                    onError(
+                      FormatException('SSE payload is not a JSON object', data),
+                      StackTrace.current,
+                    );
+                    return;
+                  }
+                  if (scope.isClosed) return;
+                  lastKnownId = sseModel.id;
+                  await onSuccess(decoded);
+                } catch (e, s) {
+                  onError(e, s);
+                }
+              }
+            },
+            onError: (dynamic e, dynamic s) async {
+              // A dropped connection is followed by a reconnect, which reports
+              // through [onError] only if it gives up.
+              if (_isTransientSseError(e)) {
+                log('SSE stream error: ${describeRequestError(e)}');
+                return;
+              }
+              onError(e, s);
+            },
+            onDone: () async {
+              log('SSE connection closed');
+              removeStreamCloser?.call();
+              if (!scope.isClosed) {
+                log('Attempting to reconnect SSE...');
+                await _listenAndRetry(
+                  url: url,
+                  onError: onError,
+                  onSuccess: onSuccess,
+                  retryOnFailure: true,
+                  scope: scope,
+                );
+              }
+            },
+          );
+          removeStreamCloser = scope.addCloser(() {
+            // Stops event delivery. The `async*` transformers only unwind once
+            // the source emits, and then report the cancellation here.
+            subscription.cancel().ignore();
+            // Closes the HTTP response, which cancelling alone does not.
+            cancelToken.cancel();
+          });
+        }
+        return;
+      } catch (error, stackTrace) {
+        removeRequestCloser();
+        if (scope.isClosed) return;
+        if (!retryOnFailure || !_isTransientSseError(error)) {
+          log('SSE connection error: ${describeRequestError(error)}');
+          onError(error, stackTrace);
+          return;
+        }
+        final jitteredDelay =
+            (retryDelayMs * (1 + _retryRandom.nextDouble())).round();
+        final delay = Duration(milliseconds: min(60000, jitteredDelay));
+        log('SSE reconnect failed: ${describeRequestError(error)}; '
+            'retrying in ${delay.inMilliseconds}ms');
+        await _waitForSseRetry(delay, scope);
+        retryDelayMs = min(60000, retryDelayMs * 2);
       }
-    } catch (error) {
-      log('SSE connection error: ${describeRequestError(error)}');
-      onError(error, StackTrace.current);
     }
+  }
+
+  /// Waits for [delay], or until [scope] is closed. Closing also cancels the
+  /// timer, so a disposed SDK leaves none pending.
+  Future<void> _waitForSseRetry(Duration delay, SseScope scope) async {
+    final done = Completer<void>();
+    Timer? timer;
+    void finish() {
+      if (!done.isCompleted) done.complete();
+    }
+
+    final removeCloser = scope.addCloser(finish);
+
+    final wait = _waitBeforeSseRetry;
+    if (wait == null) {
+      timer = Timer(delay, finish);
+    } else {
+      unawaited(wait(delay).whenComplete(finish));
+    }
+    await done.future;
+    timer?.cancel();
+    removeCloser();
+  }
+
+  bool _isTransientSseError(Object error) {
+    if (error is SocketException || error is HttpException) return true;
+    if (error is! DioException) return false;
+    final cause = error.error;
+    final status = error.response?.statusCode;
+    return error.type == DioExceptionType.connectionError ||
+        error.type == DioExceptionType.connectionTimeout ||
+        error.type == DioExceptionType.sendTimeout ||
+        error.type == DioExceptionType.receiveTimeout ||
+        (error.type == DioExceptionType.unknown &&
+            (cause is SocketException ||
+                cause is HttpException ||
+                // An interrupted handshake, not a rejected certificate.
+                (cause is HandshakeException &&
+                    !'$cause'.contains('CERTIFICATE_VERIFY_FAILED')))) ||
+        status == 408 ||
+        status == 429 ||
+        (status != null && status >= 500 && status < 600);
   }
 
   bool shouldReconnect(int statusCode) {
