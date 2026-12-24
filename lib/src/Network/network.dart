@@ -9,6 +9,7 @@ import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:growthbook_sdk_flutter/src/Network/lru_etag_cache.dart';
 import 'package:growthbook_sdk_flutter/src/Network/sse_event_transformer.dart';
 import 'package:growthbook_sdk_flutter/src/Network/sse_scope.dart';
+import 'package:growthbook_sdk_flutter/src/Utils/log_redaction.dart';
 
 typedef OnSuccess = Future<void> Function(Map<String, dynamic> onSuccess);
 typedef OnError = void Function(Object error, StackTrace stackTrace);
@@ -82,7 +83,7 @@ class DioClient extends BaseClient {
       final cancelToken = CancelToken();
       final removeRequestCloser = scope.addCloser(cancelToken.cancel);
       try {
-        log('Establishing SSE connection to: $url');
+        log('Establishing SSE connection to: ${redactUrl(url)}');
         final resp = await _dio.get(
           url,
           options: Options(responseType: ResponseType.stream),
@@ -147,7 +148,7 @@ class DioClient extends BaseClient {
               // A dropped connection is followed by a reconnect, which reports
               // through [onError] only if it gives up.
               if (_isTransientSseError(e)) {
-                log('SSE stream error: $e');
+                log('SSE stream error: ${describeRequestError(e)}');
                 return;
               }
               onError(e, s);
@@ -180,14 +181,14 @@ class DioClient extends BaseClient {
         removeRequestCloser();
         if (scope.isClosed) return;
         if (!retryOnFailure || !_isTransientSseError(error)) {
-          log('SSE connection error: $error');
+          log('SSE connection error: ${describeRequestError(error)}');
           onError(error, stackTrace);
           return;
         }
         final jitteredDelay =
             (retryDelayMs * (1 + _retryRandom.nextDouble())).round();
         final delay = Duration(milliseconds: min(60000, jitteredDelay));
-        log('SSE reconnect failed: $error; '
+        log('SSE reconnect failed: ${describeRequestError(error)}; '
             'retrying in ${delay.inMilliseconds}ms');
         await _waitForSseRetry(delay, scope);
         retryDelayMs = min(60000, retryDelayMs * 2);
@@ -290,10 +291,10 @@ class DioClient extends BaseClient {
         onError(Exception('Unexpected response format'), StackTrace.current);
       }
     } on DioException catch (e, s) {
-      log('DioException: $e');
+      log('Feature request failed: ${describeRequestError(e)}');
       onError(e, s);
     } catch (e, s) {
-      log('Unexpected error: $e');
+      log('Unexpected error: ${describeRequestError(e)}');
       onError(e, s);
     }
   }
