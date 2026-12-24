@@ -131,19 +131,31 @@ Map<String, dynamic> _buildIngestPayload({
 
 /// Builds the string two identical events have to agree on.
 ///
-/// Only the name and the event's own fields go in — deliberately not the
-/// attributes. A feature evaluation carries no unit identity of its own, so
-/// including attributes would make every attribute change look like a new
-/// event; the other SDKs draw the line in the same place.
+/// The name and the event's own fields go in, plus [identity] for events that
+/// carry no unit of their own.
+///
+/// An exposure names the unit it was bucketed on — `hashAttribute` and
+/// `hashValue` are part of its properties — so it needs no help here, and
+/// keying it on the whole attribute map would re-report one assignment every
+/// time an unrelated attribute moved. A feature evaluation names nothing, so
+/// without [identity] two people reading the same flag collapse into one
+/// event and the second person is never reported.
 ///
 /// Keys are sorted, recursively, because two encodings of the same evaluation
 /// that differ only in key order would never match. Returns null for anything
 /// that will not encode, which leaves that event undeduplicated rather than
 /// dropping it.
-String? _ingestDedupeKey(String eventName, Map<String, dynamic> properties) {
+String? _ingestDedupeKey(
+  String eventName,
+  Map<String, dynamic> properties, {
+  Map<String, dynamic>? identity,
+}) {
   try {
-    return jsonEncode(
-        _withSortedKeys({'eventName': eventName, 'properties': properties}));
+    return jsonEncode(_withSortedKeys({
+      'eventName': eventName,
+      'properties': properties,
+      if (identity != null) 'identity': identity,
+    }));
   } catch (_) {
     return null;
   }
@@ -282,8 +294,12 @@ class GBFeatureEvaluatedEvent extends GBIngestEvent {
         'variationId': variationId,
       };
 
+  /// Keyed on the attributes as well as the evaluation: feature usage belongs
+  /// to whoever was evaluated, and nothing in the event itself says who that
+  /// was.
   @override
-  String? get dedupeKey => _ingestDedupeKey(eventName, _properties);
+  String? get dedupeKey =>
+      _ingestDedupeKey(eventName, _properties, identity: attributes);
 
   @override
   Map<String, dynamic> toJson() => _buildIngestPayload(
