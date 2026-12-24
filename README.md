@@ -502,6 +502,8 @@ final sdk = await GBSDKBuilderApp(
 // No need to restart the app or refresh manually
 ```
 
+When streaming is enabled but cannot run, the SDK logs a warning once per reason, starting `Streaming is enabled, but not active`, and falls back to refreshing features when they are read after the cache expires (`ttlSeconds`), as it does without `backgroundSync`. This happens on Flutter web with the built-in client, which delivers a response only once it has ended; when there is no client key or the host is not an http(s) URL; and when the stream cannot be opened. A 404 usually means the host has no streaming endpoint (a self-hosted GrowthBook without GrowthBook Proxy) or the host URL has an extra path. A stream that fails to open is not retried. Stream errors, including a streamed payload that cannot be applied, reach the refresh handler, not `onInitializationFailure`.
+
 ### Tracking Plugins
 
 Plugins observe SDK lifecycle events (feature evaluated, experiment viewed) and can implement custom side effects such as forwarding events to an analytics backend. The SDK ships with `GrowthBookTrackingPlugin`, which batches events and sends them to the GrowthBook ingest endpoint.
