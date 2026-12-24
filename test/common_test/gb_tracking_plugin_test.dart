@@ -99,8 +99,11 @@ Future<GrowthBookSDK> _makeSDK({List<GrowthBookPlugin> plugins = const []}) {
   return builder.initialize();
 }
 
+/// A fixed key is enough: the exposure history belongs to the SDK instance,
+/// and every test here builds its own, so one test's exposure cannot suppress
+/// another's.
 GBExperiment _makeExp({double coverage = 1.0}) => GBExperiment(
-      key: 'test-exp-${DateTime.now().microsecondsSinceEpoch}',
+      key: 'test-exp',
       variations: [0, 1],
       coverage: coverage,
     );
@@ -136,6 +139,22 @@ void main() {
       final sdk = await _makeSDK(plugins: [plugin]);
       sdk.run(_makeExp(coverage: 0.0));
       expect(plugin.experimentCallCount, equals(0));
+    });
+
+    test('the same exposure reaches a second instance', () async {
+      // The exposure history belongs to the instance. A shared one let the
+      // first SDK — even one with no plugin at all — mark the exposure as
+      // reported, and every later instance then dropped it silently.
+      final first = MockPlugin();
+      final second = MockPlugin();
+      final sdkA = await _makeSDK(plugins: [first]);
+      final sdkB = await _makeSDK(plugins: [second]);
+
+      sdkA.run(_makeExp());
+      sdkB.run(_makeExp());
+
+      expect(first.experimentCallCount, equals(1));
+      expect(second.experimentCallCount, equals(1));
     });
 
     test('plugin receives onFeatureEvaluated from evalFeature()', () async {
