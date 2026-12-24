@@ -165,7 +165,7 @@ class GrowthBookSDK extends FeaturesFlowDelegate {
     // goes through `_updateEvaluationContext()`, which passes all three.
     _evaluationContext.options.pluginRegistry = _pluginRegistry;
     _evaluationContext.options.experimentHelper = _experimentHelper;
-    _evaluationContext.globalContext.onExperimentEvaluated = fireSubscriptions;
+    _evaluationContext.globalContext.onExperimentEvaluated = _fireSubscriptions;
     _featureViewModel = FeatureViewModel(
         delegate: this,
         source: FeatureDataSource(context: _context, client: _baseClient),
@@ -202,9 +202,16 @@ class GrowthBookSDK extends FeaturesFlowDelegate {
 
   Map<String, dynamic> _attributeOverrides;
 
-  List<ExperimentRunCallback> subscriptions = [];
+  /// Listeners registered through [subscribe]. Private for the same reason as
+  /// [_assigned]: a public list let one caller drop everyone else's listeners.
+  final List<ExperimentRunCallback> _subscriptions = [];
 
-  Map<String, AssignedExperiment> assigned = {};
+  /// Experiments this instance has evaluated, keyed by experiment key.
+  ///
+  /// Private: it was reachable as a mutable field, which let a caller rewrite
+  /// the SDK's own record of what a user had been shown. [getAllResults]
+  /// hands out a snapshot instead.
+  final Map<String, AssignedExperiment> _assigned = {};
 
   /// Set by [dispose]. Stops the evaluators reporting into an instance the app
   /// has finished with, including across a later context rebuild.
@@ -239,7 +246,7 @@ class GrowthBookSDK extends FeaturesFlowDelegate {
       _refreshHandler,
       pluginRegistry: _pluginRegistry,
       experimentHelper: _experimentHelper,
-      onExperimentEvaluated: _disposed ? null : fireSubscriptions,
+      onExperimentEvaluated: _disposed ? null : _fireSubscriptions,
     );
   }
 
@@ -315,8 +322,8 @@ class GrowthBookSDK extends FeaturesFlowDelegate {
   /// belong to widgets already torn down.
   Future<void> dispose() {
     _disposed = true;
-    assigned.clear();
-    subscriptions.clear();
+    _assigned.clear();
+    _subscriptions.clear();
     _pendingNotifications.clear();
     _evaluationContext.globalContext.onExperimentEvaluated = null;
     _sseScope.close();
@@ -367,22 +374,33 @@ class GrowthBookSDK extends FeaturesFlowDelegate {
     }
   }
 
-  Map<String, GBExperimentResult> getAllResults() {
-    final Map<String, GBExperimentResult> results = {};
+  /// Every experiment this instance has evaluated, keyed by experiment key.
+  ///
+  /// Each entry carries the experiment alongside its result, matching
+  /// `getAllResults()` in the reference SDK. Reading `.experimentResult` gives
+  /// what this method used to return; `.experiment` is what the caller
+  /// previously had to look up again by hand.
+  ///
+  /// The map is a read-only snapshot: later evaluations do not change it, and
+  /// adding or removing entries throws an [UnsupportedError]. Copy it with
+  /// `Map.of(...)` to edit it. The entries are the SDK's own objects, shared
+  /// rather than copied, so treat them as read-only too.
+  ///
+  /// ```dart
+  /// for (final entry in sdk.getAllResults().entries) {
+  ///   final assignment = entry.value;
+  ///   print('${entry.key}: '
+  ///       'variation ${assignment.experimentResult.variationID} '
+  ///       'of ${assignment.experiment.variations.length}');
+  /// }
+  /// ```
+  Map<String, AssignedExperiment> getAllResults() =>
+      Map.unmodifiable(_assigned);
 
-    for (var entry in assigned.entries) {
-      final experimentKey = entry.key;
-      final experimentResult = entry.value.experimentResult;
-      results[experimentKey] = experimentResult;
-    }
-
-    return results;
-  }
-
-  void fireSubscriptions(GBExperiment experiment, GBExperimentResult result) {
+  void _fireSubscriptions(GBExperiment experiment, GBExperimentResult result) {
     if (_disposed) return;
     String key = experiment.key;
-    AssignedExperiment? prevAssignedExperiment = assigned[key];
+    AssignedExperiment? prevAssignedExperiment = _assigned[key];
     bool hasChanged = prevAssignedExperiment == null ||
         prevAssignedExperiment.experimentResult.inExperiment !=
             result.inExperiment ||
@@ -390,7 +408,7 @@ class GrowthBookSDK extends FeaturesFlowDelegate {
             result.variationID;
 
     if (hasChanged) {
-      updateSubscriptions(key: key, experiment: experiment, result: result);
+      _updateSubscriptions(key: key, experiment: experiment, result: result);
       return;
     }
 
@@ -398,20 +416,20 @@ class GrowthBookSDK extends FeaturesFlowDelegate {
     // so getAllResults() reflects every evaluation. Subscribers are not notified:
     // a feature rule is re-evaluated on every read, and reporting each one would
     // turn a single assignment into a stream of identical notifications.
-    assigned[key] =
+    _assigned[key] =
         AssignedExperiment(experiment: experiment, experimentResult: result);
   }
 
-  void updateSubscriptions(
+  void _updateSubscriptions(
       {required String key,
       required GBExperiment experiment,
       required GBExperimentResult result}) {
     final assignment =
         AssignedExperiment(experiment: experiment, experimentResult: result);
-    assigned[key] = assignment;
+    _assigned[key] = assignment;
     _pendingNotifications.add(assignment);
-    // Inside an evaluation the listeners wait for it to finish; outside one —
-    // a direct call — there is nothing to wait for.
+    // Inside an evaluation the listeners wait for it to finish; outside one
+    // there is nothing to wait for.
     if (_evaluationDepth == 0) _notifySubscribers();
   }
 
@@ -451,7 +469,7 @@ class GrowthBookSDK extends FeaturesFlowDelegate {
           // Iterate a copy: a one-shot listener that unsubscribes from inside
           // its own callback would otherwise throw ConcurrentModificationError
           // out of the evaluation that triggered it.
-          for (final subscription in List.of(subscriptions)) {
+          for (final subscription in List.of(_subscriptions)) {
             // Subscribers also fire from the feature evaluation path, so a
             // throwing one would take feature() down with it. Guard it the way
             // PluginRegistry guards plugin dispatch.
@@ -470,14 +488,14 @@ class GrowthBookSDK extends FeaturesFlowDelegate {
   }
 
   Function subscribe(ExperimentRunCallback callback) {
-    subscriptions.add(callback);
+    _subscriptions.add(callback);
     return () {
-      subscriptions.remove(callback);
+      _subscriptions.remove(callback);
     };
   }
 
   void clearSubscriptions() {
-    subscriptions.clear();
+    _subscriptions.clear();
   }
 
   GBFeatureResult feature(String id) {
@@ -526,7 +544,7 @@ class GrowthBookSDK extends FeaturesFlowDelegate {
       );
       _context.stickyBucketAssignmentDocs =
           _evaluationContext.userContext.stickyBucketAssignmentDocs;
-      fireSubscriptions(experiment, result);
+      _fireSubscriptions(experiment, result);
       // Plugins are notified by [ExperimentEvaluator] itself, so that exposures
       // from feature flag rules are recorded too.
       return result;
