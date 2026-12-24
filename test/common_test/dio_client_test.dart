@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io' show HandshakeException, HttpException, SocketException;
 import 'dart:math' show min;
 import 'dart:typed_data';
@@ -663,6 +664,32 @@ void main() {
           expect(waits, entry.value - 1);
         });
       }
+
+      test('an event ID is skipped only by the scope that received it',
+          () async {
+        final c = _clientWith((_) async {
+          final stream = StreamController<Uint8List>()
+            ..add(Uint8List.fromList(
+                utf8.encode('id: 1\nevent: features\ndata: {}\n\n')));
+          return ResponseBody(stream.stream, 200);
+        });
+        final first = SseScope();
+        final second = SseScope();
+        final received = <SseScope>[];
+        Future<void> connect(SseScope scope) async {
+          await scope.run(() => c.consumeSseConnections('http://test.com/sse',
+              (_) async => received.add(scope), (_, __) {}));
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+        }
+
+        await connect(first);
+        await connect(second);
+        await connect(first);
+
+        expect(received, [first, second]);
+        first.close();
+        second.close();
+      });
 
       test('calls onError when SSE connection fails immediately', () async {
         final c = DioClient();

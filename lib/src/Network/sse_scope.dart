@@ -9,6 +9,10 @@ class SseScope {
   final Set<void Function()> _closers = {};
   bool _closed = false;
 
+  /// ID of the last event delivered to this SDK, to skip repeats after a
+  /// reconnect. Per scope, so that SDKs sharing a client all get the event.
+  String? lastEventId;
+
   static SseScope? get current => Zone.current[SseScope] as SseScope?;
 
   bool get isClosed => _closed;

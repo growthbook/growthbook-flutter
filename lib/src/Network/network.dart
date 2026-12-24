@@ -48,6 +48,9 @@ class DioClient extends BaseClient {
   final Dio _dio;
 
   Dio get client => _dio;
+
+  /// ID of the last SSE event received by any SDK instance using this client.
+  @Deprecated('Not used by the SDK: event IDs are tracked per SDK instance')
   String? lastKnownId;
 
   final LruEtagCache _etagCache = LruEtagCache(maxSize: 100);
@@ -106,7 +109,8 @@ class DioClient extends BaseClient {
               .listen(
             (sseModel) async {
               log('SSE event received: ${sseModel.name}');
-              if (sseModel.name == "features" && lastKnownId != sseModel.id) {
+              if (sseModel.name == "features" &&
+                  scope.lastEventId != sseModel.id) {
                 final data = sseModel.data;
                 if (data == null || data.isEmpty) return;
                 try {
@@ -119,6 +123,7 @@ class DioClient extends BaseClient {
                     return;
                   }
                   if (scope.isClosed) return;
+                  scope.lastEventId = sseModel.id;
                   lastKnownId = sseModel.id;
                   await onSuccess(decoded);
                 } catch (e, s) {
