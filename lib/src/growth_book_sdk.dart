@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:developer';
 
 import 'package:growthbook_sdk_flutter/growthbook_sdk_flutter.dart';
+import 'package:growthbook_sdk_flutter/src/Network/sse_scope.dart';
 import 'package:growthbook_sdk_flutter/src/Evaluator/experiment_helper.dart';
 import 'package:growthbook_sdk_flutter/src/Model/remote_eval_model.dart';
 import 'package:growthbook_sdk_flutter/src/MultiUserMode/Model/evaluation_context.dart';
@@ -206,6 +207,8 @@ class GrowthBookSDK extends FeaturesFlowDelegate {
 
   late FeatureViewModel _featureViewModel;
 
+  final SseScope _sseScope = SseScope();
+
   final BaseClient _baseClient;
 
   final OnInitializationFailure? _onInitializationFailure;
@@ -337,6 +340,7 @@ class GrowthBookSDK extends FeaturesFlowDelegate {
     _disposed = true;
     stopPolling();
     _cancelRetries();
+    _sseScope.close();
     return _pluginRegistry.close();
   }
 
@@ -381,7 +385,7 @@ class GrowthBookSDK extends FeaturesFlowDelegate {
 
   Future<void> autoRefresh() async {
     if (_context.backgroundSync) {
-      await _featureViewModel.connectBackgroundSync();
+      await _sseScope.run(_featureViewModel.connectBackgroundSync);
     }
   }
 
