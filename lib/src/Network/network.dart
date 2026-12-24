@@ -136,6 +136,7 @@ class DioClient extends BaseClient {
                   }
                   if (scope.isClosed) return;
                   scope.lastEventId = sseModel.id;
+                  // ignore: deprecated_member_use_from_same_package
                   lastKnownId = sseModel.id;
                   await onSuccess(decoded);
                 } catch (e, s) {
