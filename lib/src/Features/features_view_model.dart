@@ -12,6 +12,11 @@ import 'package:growthbook_sdk_flutter/src/Utils/feature_url_builder.dart';
 
 import 'gb_features_converter.dart';
 
+/// How a fetch round ended, and what it failed with. [error] is null on
+/// success and when the round failed without one, such as a payload with no
+/// features in it.
+typedef FetchOutcome = ({bool succeeded, Object? error});
+
 class FeatureViewModel {
   FeatureViewModel({
     required this.delegate,
@@ -34,7 +39,7 @@ class FeatureViewModel {
 
   /// Round currently running, completed with that round's own outcome so every
   /// caller joining it gets the result of the round it actually waited for.
-  Completer<bool>? _ongoingFetch;
+  Completer<FetchOutcome>? _ongoingFetch;
 
   /// Whether the round in [_ongoingFetch] bypasses the cache.
   bool _ongoingFetchForced = false;
@@ -65,6 +70,19 @@ class FeatureViewModel {
   /// flight waits for it and then runs its own, rather than reporting a round
   /// that may never have left the device.
   Future<bool> fetchFeatures(String? apiUrl,
+          {bool remoteEval = false,
+          RemoteEvalModel? payload,
+          bool force = false}) async =>
+      (await fetchOutcome(apiUrl,
+              remoteEval: remoteEval, payload: payload, force: force))
+          .succeeded;
+
+  /// [fetchFeatures], also returning what the round failed with.
+  ///
+  /// The error belongs to the round the caller waited for. Read back from the
+  /// delegate instead, it could be overwritten by another round started in
+  /// between, for example from a refresh handler that reads a flag.
+  Future<FetchOutcome> fetchOutcome(String? apiUrl,
       {bool remoteEval = false,
       RemoteEvalModel? payload,
       bool force = false}) async {
@@ -81,16 +99,16 @@ class FeatureViewModel {
       if (!force || ongoingWasForced) return outcome;
     }
 
-    final completer = Completer<bool>();
+    final completer = Completer<FetchOutcome>();
     _ongoingFetch = completer;
     _ongoingFetchForced = force;
 
-    bool succeeded;
+    FetchOutcome outcome;
     try {
-      succeeded = await _runRound(apiUrl,
+      outcome = await _runRound(apiUrl,
           remoteEval: remoteEval, payload: payload, force: force);
     } catch (e, s) {
-      succeeded = false;
+      outcome = (succeeded: false, error: e);
       delegate.featuresFetchFailed(
         error: GBError(error: e, stackTrace: s.toString()),
         isRemote: true,
@@ -100,11 +118,11 @@ class FeatureViewModel {
     }
     // After the round is off the field, so a waiter resuming here never joins
     // one that has already finished.
-    completer.complete(succeeded);
-    return succeeded;
+    completer.complete(outcome);
+    return outcome;
   }
 
-  Future<bool> _runRound(String? apiUrl,
+  Future<FetchOutcome> _runRound(String? apiUrl,
       {required bool remoteEval,
       required RemoteEvalModel? payload,
       required bool force}) async {
@@ -133,12 +151,14 @@ class FeatureViewModel {
       // on a forced round there is always a cached payload for it to confirm.
       return _fetchFromNetwork(hasCachedFeatures: force || featureMap != null);
     }
-    return true;
+    return (succeeded: true, error: null);
   }
 
-  Future<bool> _fetchFromNetwork({bool hasCachedFeatures = false}) async {
+  Future<FetchOutcome> _fetchFromNetwork(
+      {bool hasCachedFeatures = false}) async {
     // null = no callback invoked (304 Not Modified), true = success, false = error
     bool? success;
+    Object? error;
     try {
       await source.fetchFeatures(
         (data) async {
@@ -146,6 +166,7 @@ class FeatureViewModel {
         },
         (e, s) {
           success = false;
+          error = e;
           delegate.featuresFetchFailed(
             error: GBError(error: e, stackTrace: s.toString()),
             isRemote: true,
@@ -154,6 +175,7 @@ class FeatureViewModel {
       );
     } catch (e) {
       success = false;
+      error = e;
     }
     // Refresh TTL on success or 304 Not Modified (null means server confirmed cache is still valid)
     if (success != false) {
@@ -164,11 +186,13 @@ class FeatureViewModel {
     if (success == null && hasCachedFeatures) {
       delegate.featuresNotModified();
     }
-    return success != false;
+    return (succeeded: success != false, error: error);
   }
 
-  Future<bool> _fetchRemoteEval(String apiUrl, RemoteEvalModel? payload) async {
+  Future<FetchOutcome> _fetchRemoteEval(
+      String apiUrl, RemoteEvalModel? payload) async {
     bool success = false;
+    Object? error;
     try {
       await source.fetchRemoteEval(
         apiUrl: apiUrl,
@@ -178,6 +202,7 @@ class FeatureViewModel {
         },
         onError: (e, s) {
           success = false;
+          error = e;
           log('Remote Eval Error: $e');
           delegate.featuresFetchFailed(
             error: GBError(error: e, stackTrace: s.toString()),
@@ -191,11 +216,12 @@ class FeatureViewModel {
       // would reset the caller's failure count and keep the backoff from ever
       // starting.
       success = false;
+      error = e;
     }
     if (success) {
       refreshExpiresAt();
     }
-    return success;
+    return (succeeded: success, error: error);
   }
 
   Future<bool> _handleSuccess(FeaturedDataModel data) async {
