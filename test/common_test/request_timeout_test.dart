@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:growthbook_sdk_flutter/growthbook_sdk_flutter.dart';
+import 'package:growthbook_sdk_flutter/src/Network/sse_scope.dart';
 
 /// Drives the SDK against real sockets that misbehave in the ways the
 /// transport used to wait on forever: a host that accepts and never answers,
@@ -102,6 +103,92 @@ void main() {
     expect(held, isNotEmpty, reason: 'the request must reach the socket');
     expect(await failed.future, isReceiveTimeout);
     expect(stopwatch.elapsed, lessThan(const Duration(seconds: 5)));
+  });
+
+  void sendSseHeaders(Socket socket) {
+    held.add(socket);
+    socket.write('HTTP/1.1 200 OK\r\n'
+        'Content-Type: text/event-stream\r\n'
+        'Connection: close\r\n\r\n');
+  }
+
+  void sendFeatures(Socket socket) =>
+      socket.write('id: 1\nevent: features\ndata: {"features":{}}\n\n');
+
+  test('SSE: an open stream may stay silent longer than the timeout', () async {
+    await serve((socket) {
+      sendSseHeaders(socket);
+      drips.add(
+          Timer(const Duration(milliseconds: 900), () => sendFeatures(socket)));
+    });
+    final received = Completer<void>();
+    final errors = <Object>[];
+    final scope = SseScope();
+
+    await scope.run(() =>
+        DioClient(requestTimeout: const Duration(milliseconds: 300))
+            .consumeSseConnections(
+          'http://127.0.0.1:${server.port}/sub/sdk-timeout-test',
+          (_) async => received.complete(),
+          (error, _) => errors.add(error),
+        ));
+    await received.future.timeout(const Duration(seconds: 5));
+    scope.close();
+
+    expect(held, hasLength(1), reason: 'the first stream must survive');
+    expect(errors, isEmpty);
+  });
+
+  test('SSE: a reconnect that times out is retried', () async {
+    var connections = 0;
+    await serve((socket) {
+      switch (++connections) {
+        case 1:
+          sendSseHeaders(socket);
+          socket.close();
+        case 2:
+          blackHole(socket);
+        default:
+          sendSseHeaders(socket);
+          sendFeatures(socket);
+      }
+    });
+    final received = Completer<void>();
+    final errors = <Object>[];
+    final scope = SseScope();
+
+    await scope.run(() => DioClient(
+          requestTimeout: const Duration(milliseconds: 300),
+          waitBeforeSseRetry: (_) async {},
+        ).consumeSseConnections(
+          'http://127.0.0.1:${server.port}/sub/sdk-timeout-test',
+          (_) async => received.complete(),
+          (error, _) => errors.add(error),
+        ));
+    await received.future.timeout(const Duration(seconds: 5));
+    scope.close();
+
+    expect(connections, 3);
+    expect(errors, isEmpty);
+  });
+
+  test('SSE: closing the scope while waiting for headers reports nothing',
+      () async {
+    await serve(blackHole);
+    final errors = <Object>[];
+    final scope = SseScope();
+    final stopwatch = Stopwatch()..start();
+    Timer(const Duration(milliseconds: 100), scope.close);
+
+    await scope.run(() => DioClient(requestTimeout: const Duration(seconds: 5))
+            .consumeSseConnections(
+          'http://127.0.0.1:${server.port}/sub/sdk-timeout-test',
+          (_) async {},
+          (error, _) => errors.add(error),
+        ));
+
+    expect(stopwatch.elapsed, lessThan(const Duration(seconds: 3)));
+    expect(errors, isEmpty);
   });
 
   test('rejects requestTimeout together with a custom client', () {

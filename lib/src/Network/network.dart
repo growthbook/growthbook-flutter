@@ -1,11 +1,14 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:developer';
+import 'dart:io' show HandshakeException, HttpException, SocketException;
+import 'dart:math' show Random, min;
 
 import 'package:dio/dio.dart';
-import 'package:flutter/foundation.dart';
+import 'package:flutter/foundation.dart' show kIsWeb, visibleForTesting;
 import 'package:growthbook_sdk_flutter/src/Network/lru_etag_cache.dart';
 import 'package:growthbook_sdk_flutter/src/Network/sse_event_transformer.dart';
+import 'package:growthbook_sdk_flutter/src/Network/sse_scope.dart';
 
 typedef OnSuccess = Future<void> Function(Map<String, dynamic> onSuccess);
 typedef OnError = void Function(Object error, StackTrace stackTrace);
@@ -53,7 +56,9 @@ class DioClient extends BaseClient {
   DioClient({
     this.requestTimeout = defaultRequestTimeout,
     @visibleForTesting bool isWeb = kIsWeb,
+    @visibleForTesting Future<void> Function(Duration)? waitBeforeSseRetry,
   })  : _isWeb = isWeb,
+        _waitBeforeSseRetry = waitBeforeSseRetry,
         _dio = Dio(BaseOptions(
           // On the web the adapter folds connectTimeout into xhr.timeout,
           // which caps the whole XHR and would abort the SSE stream.
@@ -69,6 +74,9 @@ class DioClient extends BaseClient {
 
   final bool _isWeb;
 
+  final Future<void> Function(Duration)? _waitBeforeSseRetry;
+  final Random _retryRandom = Random();
+
   final Dio _dio;
 
   static Duration _checked(Duration timeout) {
@@ -81,16 +89,25 @@ class DioClient extends BaseClient {
 
   /// Runs [send] with a [CancelToken] that fires after [requestTimeout], and
   /// reports the expiry as a receive timeout rather than a cancellation.
+  ///
+  /// Pass [cancelToken] when something else has to cancel the request too; that
+  /// cancellation is reported as is.
   Future<Response<T>> _withDeadline<T>(
-    Future<Response<T>> Function(CancelToken? cancelToken) send,
-  ) async {
-    if (requestTimeout == Duration.zero) return send(null);
-    final cancelToken = CancelToken();
-    final deadline = Timer(requestTimeout, cancelToken.cancel);
+    Future<Response<T>> Function(CancelToken cancelToken) send, {
+    CancelToken? cancelToken,
+  }) async {
+    final token = cancelToken ?? CancelToken();
+    if (requestTimeout == Duration.zero) return send(token);
+    var expired = false;
+    final deadline = Timer(requestTimeout, () {
+      if (token.isCancelled) return;
+      expired = true;
+      token.cancel();
+    });
     try {
-      return await send(cancelToken);
+      return await send(token);
     } on DioException catch (e) {
-      if (e.type == DioExceptionType.cancel && cancelToken.isCancelled) {
+      if (e.type == DioExceptionType.cancel && expired) {
         throw DioException.receiveTimeout(
           timeout: requestTimeout,
           requestOptions: e.requestOptions,
@@ -113,67 +130,171 @@ class DioClient extends BaseClient {
     required String url,
     required OnSuccess onSuccess,
     required OnError onError,
+  }) =>
+      _listenAndRetry(
+        url: url,
+        onSuccess: onSuccess,
+        onError: onError,
+        retryOnFailure: false,
+        scope: SseScope.current ?? SseScope(),
+      );
+
+  Future<void> _listenAndRetry({
+    required String url,
+    required OnSuccess onSuccess,
+    required OnError onError,
+    required bool retryOnFailure,
+    required SseScope scope,
   }) async {
-    try {
-      log('Establishing SSE connection to: $url');
-      final options = Options(responseType: ResponseType.stream);
-      // The future completes when the headers arrive, so the deadline bounds
-      // only the wait for them. On the web it would complete at close instead.
-      final resp = _isWeb
-          ? await _dio.get(url, options: options)
-          : await _withDeadline((cancelToken) =>
-              _dio.get(url, options: options, cancelToken: cancelToken));
+    var retryDelayMs = 1000;
+    while (!scope.isClosed) {
+      final cancelToken = CancelToken();
+      final removeRequestCloser = scope.addCloser(cancelToken.cancel);
+      try {
+        log('Establishing SSE connection to: $url');
+        Future<Response<dynamic>> send(CancelToken cancelToken) => _dio.get(
+              url,
+              options: Options(responseType: ResponseType.stream),
+              cancelToken: cancelToken,
+            );
+        // The future completes when the headers arrive, so the deadline bounds
+        // only the wait for them. On the web it would complete at close instead.
+        final resp = _isWeb
+            ? await send(cancelToken)
+            : await _withDeadline(send, cancelToken: cancelToken);
 
-      final data = resp.data;
-      final statusCode = resp.statusCode;
+        final data = resp.data;
 
-      if (data is ResponseBody) {
-        data.stream
-            .cast<List<int>>()
-            .transform(const Utf8Decoder())
-            .transform(const SseEventTransformer())
-            .listen(
-          (sseModel) async {
-            log('SSE event received: ${sseModel.name}');
-            if (sseModel.name == "features" && lastKnownId != sseModel.id) {
-              final data = sseModel.data;
-              if (data == null || data.isEmpty) return;
-              try {
-                final decoded = jsonDecode(data);
-                if (decoded is! Map<String, dynamic>) {
-                  onError(
-                    FormatException('SSE payload is not a JSON object', data),
-                    StackTrace.current,
-                  );
-                  return;
+        if (scope.isClosed) {
+          if (data is ResponseBody) {
+            unawaited(data.stream.listen(null).cancel());
+          }
+          return;
+        }
+
+        if (data is ResponseBody) {
+          void Function()? removeStreamCloser;
+          // The request is done with; only the stream needs closing from here.
+          removeRequestCloser();
+          final subscription = data.stream
+              .cast<List<int>>()
+              .transform(const Utf8Decoder())
+              .transform(const SseEventTransformer())
+              .listen(
+            (sseModel) async {
+              log('SSE event received: ${sseModel.name}');
+              if (sseModel.name == "features" && lastKnownId != sseModel.id) {
+                final data = sseModel.data;
+                if (data == null || data.isEmpty) return;
+                try {
+                  final decoded = jsonDecode(data);
+                  if (decoded is! Map<String, dynamic>) {
+                    onError(
+                      FormatException('SSE payload is not a JSON object', data),
+                      StackTrace.current,
+                    );
+                    return;
+                  }
+                  if (scope.isClosed) return;
+                  lastKnownId = sseModel.id;
+                  await onSuccess(decoded);
+                } catch (e, s) {
+                  onError(e, s);
                 }
-                lastKnownId = sseModel.id;
-                await onSuccess(decoded);
-              } catch (e, s) {
-                onError(e, s);
               }
-            }
-          },
-          onError: (dynamic e, dynamic s) async {
-            onError(e, s);
-          },
-          onDone: () async {
-            log('SSE connection closed with status: $statusCode');
-            if (statusCode != null && shouldReconnect(statusCode)) {
-              log('Attempting to reconnect SSE...');
-              await listenAndRetry(
-                url: url,
-                onError: onError,
-                onSuccess: onSuccess,
-              );
-            }
-          },
-        );
+            },
+            onError: (dynamic e, dynamic s) async {
+              // A dropped connection is followed by a reconnect, which reports
+              // through [onError] only if it gives up.
+              if (_isTransientSseError(e)) {
+                log('SSE stream error: $e');
+                return;
+              }
+              onError(e, s);
+            },
+            onDone: () async {
+              log('SSE connection closed');
+              removeStreamCloser?.call();
+              if (!scope.isClosed) {
+                log('Attempting to reconnect SSE...');
+                await _listenAndRetry(
+                  url: url,
+                  onError: onError,
+                  onSuccess: onSuccess,
+                  retryOnFailure: true,
+                  scope: scope,
+                );
+              }
+            },
+          );
+          removeStreamCloser = scope.addCloser(() {
+            // Stops event delivery. The `async*` transformers only unwind once
+            // the source emits, and then report the cancellation here.
+            subscription.cancel().ignore();
+            // Closes the HTTP response, which cancelling alone does not.
+            cancelToken.cancel();
+          });
+        }
+        return;
+      } catch (error, stackTrace) {
+        removeRequestCloser();
+        if (scope.isClosed) return;
+        if (!retryOnFailure || !_isTransientSseError(error)) {
+          log('SSE connection error: $error');
+          onError(error, stackTrace);
+          return;
+        }
+        final jitteredDelay =
+            (retryDelayMs * (1 + _retryRandom.nextDouble())).round();
+        final delay = Duration(milliseconds: min(60000, jitteredDelay));
+        log('SSE reconnect failed: $error; '
+            'retrying in ${delay.inMilliseconds}ms');
+        await _waitForSseRetry(delay, scope);
+        retryDelayMs = min(60000, retryDelayMs * 2);
       }
-    } catch (error) {
-      log('SSE connection error: $error');
-      onError(error, StackTrace.current);
     }
+  }
+
+  /// Waits for [delay], or until [scope] is closed. Closing also cancels the
+  /// timer, so a disposed SDK leaves none pending.
+  Future<void> _waitForSseRetry(Duration delay, SseScope scope) async {
+    final done = Completer<void>();
+    Timer? timer;
+    void finish() {
+      if (!done.isCompleted) done.complete();
+    }
+
+    final removeCloser = scope.addCloser(finish);
+
+    final wait = _waitBeforeSseRetry;
+    if (wait == null) {
+      timer = Timer(delay, finish);
+    } else {
+      unawaited(wait(delay).whenComplete(finish));
+    }
+    await done.future;
+    timer?.cancel();
+    removeCloser();
+  }
+
+  bool _isTransientSseError(Object error) {
+    if (error is SocketException || error is HttpException) return true;
+    if (error is! DioException) return false;
+    final cause = error.error;
+    final status = error.response?.statusCode;
+    return error.type == DioExceptionType.connectionError ||
+        error.type == DioExceptionType.connectionTimeout ||
+        error.type == DioExceptionType.sendTimeout ||
+        error.type == DioExceptionType.receiveTimeout ||
+        (error.type == DioExceptionType.unknown &&
+            (cause is SocketException ||
+                cause is HttpException ||
+                // An interrupted handshake, not a rejected certificate.
+                (cause is HandshakeException &&
+                    !'$cause'.contains('CERTIFICATE_VERIFY_FAILED')))) ||
+        status == 408 ||
+        status == 429 ||
+        (status != null && status >= 500 && status < 600);
   }
 
   bool shouldReconnect(int statusCode) {
