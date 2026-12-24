@@ -488,6 +488,36 @@ Conditions read the ids as the `__gb_remoteGroupIds` attribute, and remote evalu
 
 Leave the ids unset (or pass `null`) while they are unresolved: rules that use remote groups then fail, including "not in group" rules, and one warning is logged. Pass an empty list only when the user is in no group, because that is what lets "not in group" rules match.
 
+### Interleaving
+
+Interleaving compares two rankers (search, recommendations, a feed) on the same user and query. Instead of splitting users between them, the SDK drafts one list from both with team-draft interleaving and records which ranker contributed each item. Clicks on contested items then show which ranker people prefer, with far less traffic than an A/B test of the whole page. Interleaving is a GrowthBook Enterprise feature.
+
+`interleave` fetches both rankers' lists through your `getList`, each with its ranker's config as authored in GrowthBook, and returns the drafted list:
+
+```dart
+final result = await sdk.interleave<Product>(
+  key: 'search-ranking',
+  fallbackConfig: {'algorithm': 'v1'},
+  getItemId: (product) => product.id,
+  getList: (config) => rankingService.rank(query, config['algorithm']),
+);
+// result.result, result.inExperiment, result.reason
+
+sdk.logEvent('Product Clicked', result.eventProperties(product.id));
+```
+
+- Each drafted impression is reported, with no de-duplication, as an `Interleave Exposure` event to the plugins (the built-in tracking plugin records it) and to the handler set with `GBSDKBuilderApp.setInterleaveExposureHandler`. A warning is logged once if nothing receives it.
+- Pass a `rankingId` per query or impression: it seeds the draft, so reusing it (say, across pages) replays the same list. It defaults to a random UUID.
+- Items are identified by themselves when they are strings or numbers, and by their `id` entry when they are maps. Anything else, such as your own classes, needs `getItemId`.
+- `maxItems` caps the list; `enabled: false` skips interleaving for a call, e.g. for a sort the user picked.
+- `getList` runs for both rankers at once.
+
+The list is not interleaved, and nothing is reported, when the experiment is not in the payload, its targeting excludes the user, the user has no value for its hash attribute, the SDK is disabled or in QA mode, the second ranker fails or an item has no id. One ranker's list is served then, and `result.reason` says why. When the first ranker fails, its error is the caller's.
+
+`getInterleaveRankers()` and `getInterleaveRankersForKey(key)` return every running experiment's rankers and configs without evaluating anything, for pre-computing rankings in a background job.
+
+The definitions arrive in the payload as `interleavings` (or `encryptedInterleavings`) and are cached with the features. Remote evaluation can't interleave: its replies carry no definitions, so `interleave` serves one ranker and logs a warning once. **GrowthBook only sends them to SDK connections that declare the `interleaving` capability**, which the Flutter SDK does not yet.
+
 ### Real-time Updates
 
 The GrowthBook SDK supports streaming with Server-Sent Events (SSE). When enabled, changes to features within GrowthBook will be streamed to the SDK in realtime as they are published. This is only supported on GrowthBook Cloud or if running a GrowthBook Proxy Server.

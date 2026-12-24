@@ -19,7 +19,8 @@ class FeatureViewModel {
     required this.encryptionKey,
     this.backgroundSync,
     this.ttlSeconds = 60,
-  });
+    void Function(Map<String, dynamic>? interleavings)? onInterleavings,
+  }) : _onInterleavings = onInterleavings ?? _ignoreInterleavings;
 
   final FeaturesFlowDelegate delegate;
   final FeatureDataSource source;
@@ -27,6 +28,13 @@ class FeatureViewModel {
   final bool? backgroundSync;
   final int ttlSeconds;
   int? _expiresAt;
+
+  /// Receives a payload's interleaving definitions, or null when a payload
+  /// came without any. A callback rather than a [FeaturesFlowDelegate]
+  /// method, so the apps that implement that interface keep compiling.
+  final void Function(Map<String, dynamic>? interleavings) _onInterleavings;
+
+  static void _ignoreInterleavings(Map<String, dynamic>? interleavings) {}
 
   final CachingManager manager = CachingManager();
   final utf8Encoder = const Utf8Encoder();
@@ -78,10 +86,14 @@ class FeatureViewModel {
         final receivedData =
             await manager.getContent(fileName: Constant.featureCache);
 
+        // Read before anything is applied, so a payload that arrives while
+        // this reads can't be overwritten by the cache
+        final cachedInterleavings = await _readCachedInterleavings();
         final featureMap =
             receivedData != null ? _fetchCachedFeatures(receivedData) : null;
 
         if (featureMap != null) {
+          _onInterleavings(cachedInterleavings);
           delegate.featuresFetchedSuccessfully(
             gbFeatures: featureMap,
             isRemote: false,
@@ -143,7 +155,7 @@ class FeatureViewModel {
         apiUrl: apiUrl,
         params: payload,
         onSuccess: (data) async {
-          success = await prepareFeaturesData(data);
+          success = await prepareFeaturesData(data, isRemoteEval: true);
         },
         onError: (e, s) {
           success = false;
@@ -192,14 +204,18 @@ class FeatureViewModel {
     }
   }
 
-  Future<bool> prepareFeaturesData(FeaturedDataModel data) async {
+  /// Applies a payload. [isRemoteEval] marks a remote-evaluation reply,
+  /// which carries only features and experiments (proxy-eval), so a section
+  /// it lacks says nothing about the payload's.
+  Future<bool> prepareFeaturesData(FeaturedDataModel data,
+      {bool isRemoteEval = false}) async {
     try {
       // If both features and encryptedFeatures are null, log JSON as null
       if (data.features == null && data.encryptedFeatures == null) {
         log("JSON is null.");
         return false;
       } else {
-        return await handleValidFeatures(data);
+        return await handleValidFeatures(data, isRemoteEval: isRemoteEval);
       }
     } catch (e, s) {
       handleException(e, s);
@@ -207,10 +223,12 @@ class FeatureViewModel {
     }
   }
 
-  Future<bool> handleValidFeatures(FeaturedDataModel data) async {
+  Future<bool> handleValidFeatures(FeaturedDataModel data,
+      {bool isRemoteEval = false}) async {
     if (data.features != null && data.encryptedFeatures == null) {
       // Handle non-encrypted features
       await delegate.featuresAPIModelSuccessfully(data);
+      _applyInterleavings(data, isRemoteEval: isRemoteEval);
       delegate.featuresFetchedSuccessfully(
         gbFeatures: data.features!,
         isRemote: true,
@@ -241,8 +259,11 @@ class FeatureViewModel {
       var isHandleEncryptedSavedGroups = true;
 
       if (data.encryptedFeatures != null) {
-        isHandleEncryptedFeatures =
-            handleEncryptedFeatures(data.encryptedFeatures!);
+        isHandleEncryptedFeatures = _handleEncryptedFeatures(
+          data.encryptedFeatures!,
+          beforeApplying: () =>
+              _applyInterleavings(data, isRemoteEval: isRemoteEval),
+        );
       }
 
       if (data.encryptedSavedGroups != null) {
@@ -253,7 +274,14 @@ class FeatureViewModel {
     }
   }
 
-  bool handleEncryptedFeatures(String encryptedFeatures) {
+  bool handleEncryptedFeatures(String encryptedFeatures) =>
+      _handleEncryptedFeatures(encryptedFeatures);
+
+  /// [beforeApplying] runs once the features have decrypted and before they
+  /// are applied, so what arrived with them is applied with them or not at
+  /// all.
+  bool _handleEncryptedFeatures(String encryptedFeatures,
+      {void Function()? beforeApplying}) {
     if (encryptedFeatures.isEmpty) {
       logError("Failed to parse encrypted data.");
       return false;
@@ -272,6 +300,7 @@ class FeatureViewModel {
       );
 
       if (extractedFeatures != null) {
+        beforeApplying?.call();
         delegate.featuresFetchedSuccessfully(
             gbFeatures: extractedFeatures, isRemote: true);
         final featureData = utf8Encoder.convert(jsonEncode(extractedFeatures));
@@ -332,6 +361,75 @@ class FeatureViewModel {
       );
       return false;
     }
+  }
+
+  /// Applies and caches the payload's interleaving definitions. Called just
+  /// before its features are applied, so a refresh handler sees both.
+  ///
+  /// A payload without them clears them, so a stopped experiment stops being
+  /// drafted, except a remote-evaluation reply, which never carries them
+  /// (proxy-eval returns features and experiments only). Encrypted ones that
+  /// can't be opened clear them too, without costing the features they came
+  /// with: serving one ranker is safe, while drafting on the previous
+  /// definitions would report exposures to a stale experiment.
+  void _applyInterleavings(FeaturedDataModel data,
+      {required bool isRemoteEval}) {
+    final encrypted = data.encryptedInterleavings;
+    if (encrypted != null && encrypted.isNotEmpty) {
+      final interleavings = _decryptInterleavings(encrypted);
+      if (interleavings == null) {
+        logError('Failed to decrypt interleavings.');
+        _onInterleavings(null);
+        _clearCachedInterleavings();
+        return;
+      }
+      _onInterleavings(interleavings);
+      manager.putData(
+        fileName: Constant.interleavingsCache,
+        content: utf8Encoder.convert(encrypted),
+      );
+    } else if (data.interleavings != null) {
+      _onInterleavings(data.interleavings);
+      manager.putData(
+        fileName: Constant.interleavingsCache,
+        content: utf8Encoder.convert(jsonEncode(data.interleavings)),
+      );
+    } else if (!isRemoteEval) {
+      _onInterleavings(null);
+      _clearCachedInterleavings();
+    }
+  }
+
+  /// Empties rather than removes the cache file: the write joins the file's
+  /// write queue, so it can't delete what a later payload writes.
+  void _clearCachedInterleavings() => manager.putData(
+        fileName: Constant.interleavingsCache,
+        content: Uint8List(0),
+      );
+
+  /// The cached interleaving definitions, which go with the cached features,
+  /// or null when there are none.
+  Future<Map<String, dynamic>?> _readCachedInterleavings() async {
+    Map<String, dynamic>? interleavings;
+    try {
+      final cached =
+          await manager.getContent(fileName: Constant.interleavingsCache);
+      if (cached != null && cached.isNotEmpty) {
+        final text = utf8Decoder.convert(cached);
+        // Stored encrypted when they arrived encrypted, which isn't JSON
+        interleavings = text.startsWith('{')
+            ? jsonDecode(text) as Map<String, dynamic>
+            : _decryptInterleavings(text);
+      }
+    } catch (e) {
+      log('Failed to read cached interleavings: ${e.runtimeType}');
+    }
+    return interleavings;
+  }
+
+  Map<String, dynamic>? _decryptInterleavings(String encrypted) {
+    if (encryptionKey.isEmpty) return null;
+    return Crypto().getInterleavingsFromEncrypted(encrypted, encryptionKey);
   }
 
   void handleException(dynamic e, dynamic s) {

@@ -5,6 +5,7 @@ import 'dart:developer';
 import 'package:growthbook_sdk_flutter/growthbook_sdk_flutter.dart';
 import 'package:growthbook_sdk_flutter/src/Network/sse_scope.dart';
 import 'package:growthbook_sdk_flutter/src/Evaluator/experiment_helper.dart';
+import 'package:growthbook_sdk_flutter/src/Interleave/interleave.dart';
 import 'package:growthbook_sdk_flutter/src/Model/remote_eval_model.dart';
 import 'package:growthbook_sdk_flutter/src/MultiUserMode/Model/evaluation_context.dart';
 import 'package:growthbook_sdk_flutter/src/Utils/crypto.dart';
@@ -57,6 +58,7 @@ class GBSDKBuilderApp {
   GBFeatureUsageCallback? featureUsageCallback;
   final List<GrowthBookPlugin> _plugins = [];
   List<String>? _remoteGroupIds;
+  GBInterleaveExposureHandler? _interleaveExposureHandler;
 
   Future<GrowthBookSDK> initialize() async {
     final gbContext = GBContext(
@@ -82,6 +84,7 @@ class GBSDKBuilderApp {
         refreshHandler: refreshHandler,
         refreshHandlerV2: refreshHandlerV2,
         pluginRegistry: PluginRegistry(_plugins),
+        interleaveExposureHandler: _interleaveExposureHandler,
         ttlSeconds: ttlSeconds);
     await gb.refresh();
     await gb.refreshStickyBucketService(null);
@@ -132,6 +135,19 @@ class GBSDKBuilderApp {
     _remoteGroupIds = remoteGroupIds;
     return this;
   }
+
+  /// Registers a handler for every impression [GrowthBookSDK.interleave]
+  /// drafts, with no de-duplication. Record these exposures for the
+  /// interleaving analysis.
+  ///
+  /// The same impressions also reach plugins as a
+  /// [GBInterleaveExposure.eventName] event, which the built-in tracking
+  /// plugin records, so set this only if you want the typed exposure.
+  GBSDKBuilderApp setInterleaveExposureHandler(
+      GBInterleaveExposureHandler handler) {
+    _interleaveExposureHandler = handler;
+    return this;
+  }
 }
 
 /// The main export of the libraries is a simple GrowthBook wrapper class that
@@ -147,6 +163,7 @@ class GrowthBookSDK extends FeaturesFlowDelegate {
     CacheRefreshHandler? refreshHandler,
     CacheRefreshHandlerV2? refreshHandlerV2,
     PluginRegistry? pluginRegistry,
+    GBInterleaveExposureHandler? interleaveExposureHandler,
     required int ttlSeconds,
   })  : _context = context,
         _evaluationContext =
@@ -156,6 +173,7 @@ class GrowthBookSDK extends FeaturesFlowDelegate {
         _refreshHandlerV2 = refreshHandlerV2,
         _baseClient = client ?? DioClient(),
         _pluginRegistry = pluginRegistry ?? PluginRegistry.empty,
+        _interleaveExposureHandler = interleaveExposureHandler,
         _forcedFeatures = [],
         _attributeOverrides = {} {
     // The initializer list cannot reach `_pluginRegistry`, and a caller may
@@ -169,7 +187,8 @@ class GrowthBookSDK extends FeaturesFlowDelegate {
         source: FeatureDataSource(context: _context, client: _baseClient),
         encryptionKey: _context.encryptionKey ?? "",
         backgroundSync: _context.backgroundSync,
-        ttlSeconds: ttlSeconds);
+        ttlSeconds: ttlSeconds,
+        onInterleavings: (interleavings) => _interleavings = interleavings);
     autoRefresh();
   }
 
@@ -191,6 +210,18 @@ class GrowthBookSDK extends FeaturesFlowDelegate {
   final CacheRefreshHandlerV2? _refreshHandlerV2;
 
   final PluginRegistry _pluginRegistry;
+
+  final GBInterleaveExposureHandler? _interleaveExposureHandler;
+
+  /// The payload's interleaving definitions, keyed by experiment key.
+  /// Evaluation doesn't read them; [interleave] does.
+  Map<String, dynamic>? _interleavings;
+
+  /// Set once the warning that interleave exposures go nowhere is logged.
+  bool _warnedNoInterleaveConsumer = false;
+
+  /// Set once the warning that remote evaluation can't interleave is logged.
+  bool _warnedInterleaveRemoteEval = false;
 
   /// Exposures this instance has already reported. Outlives every evaluation
   /// context rebuild, so an attribute update does not re-report them.
@@ -240,6 +271,178 @@ class GrowthBookSDK extends FeaturesFlowDelegate {
   /// ```
   void logEvent(String eventName, [Map<String, dynamic>? properties]) {
     _pluginRegistry.logEvent(eventName, properties, _context.attributes);
+  }
+
+  /// Merges the lists of an interleaving experiment's two rankers into one
+  /// with team-draft interleaving, and reports the impression to the handler
+  /// set with [GBSDKBuilderApp.setInterleaveExposureHandler] and, as a
+  /// [GBInterleaveExposure.eventName] event, to the plugins. The same payload
+  /// and [rankingId] always give the same order.
+  ///
+  /// [getList] is called with each ranker's config as authored in
+  /// GrowthBook, for both rankers at once.
+  ///
+  /// The list is not interleaved, and nothing is reported, when the
+  /// experiment is not in the payload, its targeting excludes the user, the
+  /// user has no value for its hash attribute, the SDK is disabled or in QA
+  /// mode, [enabled] is false, the second ranker fails or an item has no id.
+  /// One ranker's list is served then, and [GBInterleaveResult.reason] says
+  /// why: the first ranker's, the one the experiment's `$interleave:` flag
+  /// names, or [fallbackConfig]'s when the experiment is not in the payload.
+  ///
+  /// Fails with what [getList] fails with for the list being served, which
+  /// for an interleaved call is the first ranker's: it is the default, so
+  /// nothing is left to serve without it. The second ranker's call is
+  /// awaited first.
+  ///
+  /// - [key]: the interleaving experiment's key.
+  /// - [fallbackConfig]: the config [getList] gets when the experiment is not
+  ///   in the payload, e.g. before it starts or after it stops.
+  /// - [rankingId]: one id per query or impression. It seeds the draft, so
+  ///   reusing it, e.g. across pages, replays the same list. Defaults to a
+  ///   random UUID.
+  /// - [enabled]: false skips interleaving for this call, e.g. for a sort the
+  ///   user selected, and serves the first ranker's list.
+  /// - [maxItems]: caps the returned list; null for no cap.
+  /// - [getItemId]: an item's id, which must not be empty. Defaults to the
+  ///   item itself for strings and numbers, and the `id` entry of a map.
+  ///
+  /// ```dart
+  /// final result = await sdk.interleave<Product>(
+  ///   key: 'search-ranking',
+  ///   fallbackConfig: {'algorithm': 'v1'},
+  ///   getItemId: (product) => product.id,
+  ///   getList: (config) => rankingService.rank(query, config['algorithm']),
+  /// );
+  /// ```
+  Future<GBInterleaveResult<T>> interleave<T>({
+    required String key,
+    required Map<String, dynamic> fallbackConfig,
+    required FutureOr<List<T>> Function(Map<String, dynamic> config) getList,
+    String? rankingId,
+    bool enabled = true,
+    int? maxItems,
+    String Function(T item)? getItemId,
+  }) {
+    final call = InterleaveCall<T>(
+      rankingId: rankingId,
+      maxItems: maxItems,
+      getItemId: getItemId,
+      getList: getList,
+    );
+    return call.run(_interleavePlan(key, fallbackConfig, enabled: enabled));
+  }
+
+  /// Decides, before any ranker runs, whether to draft or which list to
+  /// serve.
+  InterleavePlan _interleavePlan(
+      String key, Map<String, dynamic> fallbackConfig,
+      {required bool enabled}) {
+    final definition = InterleavingDefinition.parse(_interleavings?[key]);
+    final variations = definition?.variations ?? const <GBInterleaveRanker>[];
+
+    InterleavePlan serve(
+            GBInterleaveRanker? ranker, GBInterleaveReason reason) =>
+        ServePlan(ranker?.config ?? fallbackConfig, ranker?.key, reason);
+
+    if (!enabled || _context.enabled == false || _context.qaMode) {
+      return serve(variations.isEmpty ? null : variations[0],
+          GBInterleaveReason.disabled);
+    }
+    if (definition == null || variations.length != 2) {
+      if (_context.remoteEval &&
+          _interleavings == null &&
+          !_warnedInterleaveRemoteEval) {
+        _warnedInterleaveRemoteEval = true;
+        logger.w('Interleaving is not supported with remote evaluation, '
+            'whose replies carry no interleaving definitions: interleave() '
+            'serves one ranker.');
+      }
+      return serve(null, GBInterleaveReason.noExperiment);
+    }
+
+    // Evaluated like any other feature, so its targeting and coverage apply
+    // and it is reported as feature usage, as in the reference SDK
+    final flag = evalFeature('$interleaveFeaturePrefix$key').value;
+    final hashValue = interleaveHashValue(
+        _evaluationContext.userContext.attributes?[definition.hashAttribute]);
+
+    if (flag is! Map || !jsTruthy(flag['interleave'])) {
+      // Without the hash attribute the flag's rule is skipped too, and the
+      // missing attribute is the cause worth reporting
+      final reason = hashValue == null
+          ? GBInterleaveReason.noHashAttribute
+          : GBInterleaveReason.notTargeted;
+      // A flag that isn't interleaving serves its value, a ranker's key
+      if (flag is String) {
+        final named = variations.where((ranker) => ranker.key == flag);
+        return serve(named.isEmpty ? null : named.first, reason);
+      }
+      return serve(variations[0], reason);
+    }
+    if (hashValue == null) {
+      return serve(variations[0], GBInterleaveReason.noHashAttribute);
+    }
+
+    final handler = _interleaveExposureHandler;
+    if (handler == null &&
+        _pluginRegistry.isEmpty &&
+        !_warnedNoInterleaveConsumer) {
+      _warnedNoInterleaveConsumer = true;
+      logger.w('Interleave exposures are not being recorded: set '
+          'setInterleaveExposureHandler or add a tracking plugin.');
+    }
+    // The attributes the user was drafted with, should they change while the
+    // rankers fetch
+    final attributes = _context.attributes;
+    return DraftPlan(key, definition, hashValue, (exposure) {
+      // Exposure reporting must never break serving
+      if (handler != null) {
+        void failed(Object e) =>
+            logger.e('Interleave exposure handler failed: ${e.runtimeType}');
+        try {
+          final pending = handler(exposure);
+          if (pending is Future) pending.catchError(failed);
+        } catch (e) {
+          failed(e);
+        }
+      }
+      _pluginRegistry.logEvent(
+          GBInterleaveExposure.eventName, exposure.toJson(), attributes);
+    });
+  }
+
+  /// The rankers of every interleaving experiment in the payload, keyed by
+  /// experiment key, with the control ranker first.
+  ///
+  /// For pre-computing rankings, e.g. in a background job, with no user to
+  /// call [interleave] for. Nothing is evaluated and nothing is reported:
+  /// these are every ranker that could be served to someone, not what a given
+  /// user gets. An experiment is left out when it doesn't have exactly two
+  /// rankers or its `$interleave:` flag isn't in the payload, since it can't
+  /// be interleaved then. Empty until a payload has loaded.
+  Map<String, List<GBInterleaveRanker>> getInterleaveRankers() {
+    return {
+      for (final key in _interleavings?.keys ?? const <String>[])
+        if (_activeRankers(key) case final rankers?) key: rankers,
+    };
+  }
+
+  /// The rankers of one interleaving experiment, as [getInterleaveRankers]
+  /// returns them; empty when it has none.
+  List<GBInterleaveRanker> getInterleaveRankersForKey(String key) =>
+      _activeRankers(key) ?? [];
+
+  List<GBInterleaveRanker>? _activeRankers(String key) {
+    // interleave() only drafts when the flag is in the payload, so a
+    // definition that outlived its flag would only ever serve the first
+    // ranker
+    if (!_context.features.containsKey('$interleaveFeaturePrefix$key')) {
+      return null;
+    }
+    final variations =
+        InterleavingDefinition.parse(_interleavings?[key])?.variations;
+    return variations != null && variations.length == 2 ? variations : null;
   }
 
   /// Delivers whatever the registered plugins have buffered, leaving them
