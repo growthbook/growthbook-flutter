@@ -362,9 +362,11 @@ void main() {
           final finished = Completer<void>();
           var calls = 0;
           final delays = <Duration>[];
-          final c = DioClient(waitBeforeSseRetry: (delay) async {
-            delays.add(delay);
-          });
+          final c = DioClient(
+              sseStableAfter: Duration.zero,
+              waitBeforeSseRetry: (delay) async {
+                delays.add(delay);
+              });
           c.client.httpClientAdapter = _MockAdapter((options) async {
             switch (++calls) {
               case 1:
@@ -420,7 +422,8 @@ void main() {
       test('stops retrying when a reconnect returns HTTP 401', () async {
         var calls = 0;
         final error = Completer<Object>();
-        final c = DioClient(waitBeforeSseRetry: (_) async {});
+        final c = DioClient(
+            sseStableAfter: Duration.zero, waitBeforeSseRetry: (_) async {});
         c.client.httpClientAdapter = _MockAdapter((_) async {
           return ResponseBody.fromString('', [200, 503, 401][calls++]);
         });
@@ -445,7 +448,9 @@ void main() {
           final finished = Completer<void>();
           var calls = 0;
           var waits = 0;
-          final c = DioClient(waitBeforeSseRetry: (_) async => waits++);
+          final c = DioClient(
+              sseStableAfter: Duration.zero,
+              waitBeforeSseRetry: (_) async => waits++);
           c.client.httpClientAdapter = _MockAdapter((options) async {
             switch (++calls) {
               case 1:
@@ -491,7 +496,9 @@ void main() {
         var calls = 0;
         var waits = 0;
         final errors = <Object>[];
-        final c = DioClient(waitBeforeSseRetry: (_) async => waits++);
+        final c = DioClient(
+            sseStableAfter: Duration.zero,
+            waitBeforeSseRetry: (_) async => waits++);
         c.client.httpClientAdapter = _MockAdapter((options) async {
           calls++;
           throw DioException.connectionError(
@@ -515,7 +522,9 @@ void main() {
         final error = Completer<Object>();
         var waits = 0;
         final adapter = _OnceThenErrorAdapter(ResponseBody.fromString('', 200));
-        final c = DioClient(waitBeforeSseRetry: (_) async => waits++);
+        final c = DioClient(
+            sseStableAfter: Duration.zero,
+            waitBeforeSseRetry: (_) async => waits++);
         c.client.httpClientAdapter = adapter;
 
         await c.consumeSseConnections(
@@ -538,10 +547,12 @@ void main() {
         var errors = 0;
         final scope = SseScope();
         final waiting = Completer<void>();
-        final c = DioClient(waitBeforeSseRetry: (_) {
-          waiting.complete();
-          return Completer<void>().future;
-        });
+        final c = DioClient(
+            sseStableAfter: Duration.zero,
+            waitBeforeSseRetry: (_) {
+              waiting.complete();
+              return Completer<void>().future;
+            });
         c.client.httpClientAdapter = _MockAdapter((_) async {
           return ResponseBody.fromString('', [200, 503][min(calls++, 1)]);
         });
@@ -563,7 +574,7 @@ void main() {
           (tester) async {
         var calls = 0;
         final scope = SseScope();
-        final c = DioClient();
+        final c = DioClient(sseStableAfter: Duration.zero);
         c.client.httpClientAdapter = _MockAdapter((_) async {
           return ResponseBody.fromString('', [200, 503][min(calls++, 1)]);
         });
@@ -612,7 +623,8 @@ void main() {
         var calls = 0;
         final errors = <Object>[];
         final reconnected = Completer<void>();
-        final c = _clientWith((_) async {
+        final c = DioClient(sseStableAfter: Duration.zero);
+        c.client.httpClientAdapter = _MockAdapter((_) async {
           if (++calls == 1) {
             return ResponseBody(
                 Stream.error(const SocketException('network changed')), 200);
@@ -639,7 +651,9 @@ void main() {
           var calls = 0;
           var waits = 0;
           final finished = Completer<void>();
-          final c = DioClient(waitBeforeSseRetry: (_) async => waits++);
+          final c = DioClient(
+              sseStableAfter: Duration.zero,
+              waitBeforeSseRetry: (_) async => waits++);
           c.client.httpClientAdapter = _MockAdapter((options) async {
             switch (++calls) {
               case 1:
@@ -664,6 +678,126 @@ void main() {
           expect(waits, entry.value - 1);
         });
       }
+
+      group('short-lived streams', () {
+        /// Runs until a reconnect gets 401 and returns the backoff delays.
+        /// Each step is a status, or for a 200 how long its stream stays open.
+        Future<List<int>> delaysFor(List<Object> steps,
+            {String body = ''}) async {
+          final delays = <int>[];
+          final finished = Completer<void>();
+          var calls = 0;
+          final c = DioClient(
+            sseStableAfter: const Duration(milliseconds: 200),
+            waitBeforeSseRetry: (delay) async =>
+                delays.add(delay.inMilliseconds),
+          );
+          c.client.httpClientAdapter = _MockAdapter((_) async {
+            final step = calls < steps.length ? steps[calls] : 401;
+            calls++;
+            if (step is int) return ResponseBody.fromString('', step);
+            final stream = StreamController<Uint8List>();
+            if (body.isNotEmpty) {
+              stream.add(Uint8List.fromList(utf8.encode(body)));
+            }
+            Timer(step as Duration, stream.close);
+            return ResponseBody(stream.stream, 200);
+          });
+          await c.consumeSseConnections(
+            'http://test.com/sse',
+            (_) async {},
+            (_, __) => finished.complete(),
+          );
+          await finished.future.timeout(const Duration(seconds: 5));
+          expect(calls, steps.length + 1);
+          return delays;
+        }
+
+        void expectBackoff(List<int> delays, List<int> bases) {
+          expect(delays, hasLength(bases.length));
+          for (var i = 0; i < bases.length; i++) {
+            expect(delays[i], inInclusiveRange(bases[i], bases[i] * 2));
+          }
+        }
+
+        const short = Duration.zero;
+        const stable = Duration(milliseconds: 400);
+
+        test('back off with a growing delay', () async {
+          expectBackoff(
+              await delaysFor([short, short, short]), [1000, 2000, 4000]);
+        });
+
+        test('back off even if an event was received', () async {
+          const event = 'id: 1\nevent: features\ndata: {"features":{}}\n\n';
+          expectBackoff(
+              await delaysFor([short, short], body: event), [1000, 2000]);
+        });
+
+        test('share the backoff with failed reconnects', () async {
+          expectBackoff(
+              await delaysFor([short, 503, short]), [1000, 2000, 4000]);
+        });
+
+        test('a stable stream reconnects at once and resets the delay',
+            () async {
+          expectBackoff(await delaysFor([short, short, stable, short]),
+              [1000, 2000, 1000]);
+        });
+
+        test('do not include streams ended by the receive timeout', () async {
+          var calls = 0;
+          var waits = 0;
+          final finished = Completer<void>();
+          final c = DioClient(waitBeforeSseRetry: (_) async => waits++);
+          c.client.options.receiveTimeout = const Duration(milliseconds: 50);
+          c.client.httpClientAdapter = _MockAdapter((_) async {
+            if (++calls > 2) return ResponseBody.fromString('', 401);
+            // Dio starts the timeout after the first chunk, then the stream
+            // stays idle.
+            final stream = StreamController<Uint8List>()
+              ..add(Uint8List.fromList(utf8.encode('retry: 10000\n\n')));
+            return ResponseBody(stream.stream, 200);
+          });
+
+          await c.consumeSseConnections(
+            'http://test.com/sse',
+            (_) async {},
+            (_, __) => finished.complete(),
+          );
+          await finished.future.timeout(const Duration(seconds: 5));
+
+          expect(calls, 3);
+          expect(waits, 0);
+        });
+
+        test('closing the scope ends the backoff', () async {
+          var calls = 0;
+          var errors = 0;
+          final scope = SseScope();
+          final waiting = Completer<void>();
+          final c = DioClient(waitBeforeSseRetry: (_) {
+            waiting.complete();
+            return Completer<void>().future;
+          });
+          c.client.httpClientAdapter = _MockAdapter((_) async {
+            calls++;
+            return ResponseBody.fromString('', 200);
+          });
+
+          await scope.run(() => c.consumeSseConnections(
+                'http://test.com/sse',
+                (_) async {},
+                (_, __) => errors++,
+              ));
+          await waiting.future.timeout(const Duration(seconds: 5));
+          scope.close();
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+
+          expect(calls, 1);
+          expect(errors, 0);
+        });
+      });
 
       test('an event ID is skipped only by the scope that received it',
           () async {

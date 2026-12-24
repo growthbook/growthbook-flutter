@@ -39,10 +39,19 @@ abstract class BaseClient {
 class DioClient extends BaseClient {
   DioClient({
     @visibleForTesting Future<void> Function(Duration)? waitBeforeSseRetry,
+    @visibleForTesting Duration sseStableAfter = const Duration(seconds: 5),
   })  : _dio = Dio(),
-        _waitBeforeSseRetry = waitBeforeSseRetry;
+        _waitBeforeSseRetry = waitBeforeSseRetry,
+        _sseStableAfter = sseStableAfter;
+
+  static const int _initialSseRetryDelayMs = 1000;
+  static const int _maxSseRetryDelayMs = 60000;
 
   final Future<void> Function(Duration)? _waitBeforeSseRetry;
+
+  /// How long a stream must stay open for its end to count as an ordinary
+  /// disconnect, which reconnects at once and resets the backoff.
+  final Duration _sseStableAfter;
   final Random _retryRandom = Random();
 
   final Dio _dio;
@@ -76,8 +85,9 @@ class DioClient extends BaseClient {
     required OnError onError,
     required bool retryOnFailure,
     required SseScope scope,
+    int initialRetryDelayMs = _initialSseRetryDelayMs,
   }) async {
-    var retryDelayMs = 1000;
+    var retryDelayMs = initialRetryDelayMs;
     while (!scope.isClosed) {
       final cancelToken = CancelToken();
       final removeRequestCloser = scope.addCloser(cancelToken.cancel);
@@ -102,6 +112,8 @@ class DioClient extends BaseClient {
           void Function()? removeStreamCloser;
           // The request is done with; only the stream needs closing from here.
           removeRequestCloser();
+          final openFor = Stopwatch()..start();
+          var endedByReceiveTimeout = false;
           final subscription = data.stream
               .cast<List<int>>()
               .transform(const Utf8Decoder())
@@ -132,6 +144,10 @@ class DioClient extends BaseClient {
               }
             },
             onError: (dynamic e, dynamic s) async {
+              if (e is DioException &&
+                  e.type == DioExceptionType.receiveTimeout) {
+                endedByReceiveTimeout = true;
+              }
               // A dropped connection is followed by a reconnect, which reports
               // through [onError] only if it gives up.
               if (_isTransientSseError(e)) {
@@ -143,16 +159,25 @@ class DioClient extends BaseClient {
             onDone: () async {
               log('SSE connection closed');
               removeStreamCloser?.call();
-              if (!scope.isClosed) {
-                log('Attempting to reconnect SSE...');
-                await _listenAndRetry(
-                  url: url,
-                  onError: onError,
-                  onSuccess: onSuccess,
-                  retryOnFailure: true,
-                  scope: scope,
-                );
+              if (scope.isClosed) return;
+              var nextRetryDelayMs = _initialSseRetryDelayMs;
+              // A server that accepts the request and closes the stream right
+              // away would otherwise be reconnected to in a tight loop. The
+              // app's own receive timeout ends idle streams that are healthy.
+              if (!endedByReceiveTimeout && openFor.elapsed < _sseStableAfter) {
+                nextRetryDelayMs = await _backOff(
+                    'SSE stream closed early', retryDelayMs, scope);
+                if (scope.isClosed) return;
               }
+              log('Attempting to reconnect SSE...');
+              await _listenAndRetry(
+                url: url,
+                onError: onError,
+                onSuccess: onSuccess,
+                retryOnFailure: true,
+                scope: scope,
+                initialRetryDelayMs: nextRetryDelayMs,
+              );
             },
           );
           removeStreamCloser = scope.addCloser(() {
@@ -172,15 +197,22 @@ class DioClient extends BaseClient {
           onError(error, stackTrace);
           return;
         }
-        final jitteredDelay =
-            (retryDelayMs * (1 + _retryRandom.nextDouble())).round();
-        final delay = Duration(milliseconds: min(60000, jitteredDelay));
-        log('SSE reconnect failed: $error; '
-            'retrying in ${delay.inMilliseconds}ms');
-        await _waitForSseRetry(delay, scope);
-        retryDelayMs = min(60000, retryDelayMs * 2);
+        retryDelayMs =
+            await _backOff('SSE reconnect failed: $error', retryDelayMs, scope);
       }
     }
+  }
+
+  /// Waits for [retryDelayMs] plus jitter, or until [scope] is closed. Returns
+  /// the delay to use for the next attempt.
+  Future<int> _backOff(String reason, int retryDelayMs, SseScope scope) async {
+    final jitteredDelay =
+        (retryDelayMs * (1 + _retryRandom.nextDouble())).round();
+    final delay =
+        Duration(milliseconds: min(_maxSseRetryDelayMs, jitteredDelay));
+    log('$reason; retrying in ${delay.inMilliseconds}ms');
+    await _waitForSseRetry(delay, scope);
+    return min(_maxSseRetryDelayMs, retryDelayMs * 2);
   }
 
   /// Waits for [delay], or until [scope] is closed. Closing also cancels the
