@@ -34,4 +34,15 @@ class ExperimentHelper {
     // Return false to indicate the experiment was not previously tracked
     return false;
   }
+
+  /// Forgets every exposure reported so far.
+  ///
+  /// Called from `GrowthBookSDK.dispose()`, matching `destroy()` in the
+  /// reference SDK. A replacement instance does not need this — it builds its
+  /// own helper and starts empty either way. What it buys is that disposing
+  /// releases the set rather than holding it for as long as something still
+  /// references the SDK.
+  void clear() {
+    _trackedExperiments.clear();
+  }
 }
