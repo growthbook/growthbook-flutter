@@ -66,6 +66,7 @@ class FeatureViewModel {
         if (receivedData != null) {
           final featureMap = _fetchCachedFeatures(receivedData);
           if (featureMap != null) {
+            await _serveCachedSavedGroups();
             delegate.featuresFetchedSuccessfully(
               gbFeatures: featureMap,
               isRemote: false,
@@ -82,6 +83,7 @@ class FeatureViewModel {
             receivedData != null ? _fetchCachedFeatures(receivedData) : null;
 
         if (featureMap != null) {
+          await _serveCachedSavedGroups();
           delegate.featuresFetchedSuccessfully(
             gbFeatures: featureMap,
             isRemote: false,
@@ -190,6 +192,27 @@ class FeatureViewModel {
       handleException(e, s);
       return null;
     }
+  }
+
+  /// Saved groups are cached apart from the features whose rules use them.
+  Future<void> _serveCachedSavedGroups() async {
+    final receivedData =
+        await manager.getContent(fileName: Constant.savedGroupsCache);
+    if (receivedData == null) return;
+
+    final SavedGroupsValues savedGroups;
+    try {
+      savedGroups =
+          jsonDecode(utf8Decoder.convert(receivedData)) as SavedGroupsValues;
+    } catch (e) {
+      log('Failed to parse cached saved groups, clearing corrupt cache: $e');
+      await manager.removeContent(fileName: Constant.savedGroupsCache);
+      return;
+    }
+    delegate.savedGroupsFetchedSuccessfully(
+      savedGroups: savedGroups,
+      isRemote: false,
+    );
   }
 
   Future<bool> prepareFeaturesData(FeaturedDataModel data) async {
