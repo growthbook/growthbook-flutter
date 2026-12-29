@@ -11,6 +11,16 @@
 
 * **ci:** enforce dart format with --set-exit-if-changed ([#162](https://github.com/growthbook/growthbook-flutter/issues/162)) ([d51dfbd](https://github.com/growthbook/growthbook-flutter/commit/d51dfbd))
 
+## [5.1.2](https://github.com/growthbook/growthbook-flutter/compare/v5.1.1...v5.1.2) (2026-12-29)
+
+
+### Bug Fixes
+
+* back off after short-lived SSE streams ([#221](https://github.com/growthbook/growthbook-flutter/issues/221)) ([89b2cf1](https://github.com/growthbook/growthbook-flutter/commit/89b2cf17854201f00f1e7d1b0aec0e9024f1a857))
+* load cached saved groups on startup ([#222](https://github.com/growthbook/growthbook-flutter/issues/222)) ([06f55ee](https://github.com/growthbook/growthbook-flutter/commit/06f55ee54445fdab3a470fd32b1c1fc1508864fd))
+* stop reporting and forget exposure history after dispose() ([#211](https://github.com/growthbook/growthbook-flutter/issues/211)) ([3a257f5](https://github.com/growthbook/growthbook-flutter/commit/3a257f597f0548a320cc1a1a7ac6c6e952487b2f))
+* **tracking:** default ingestor host to us-east-1.gb-ingest.com ([#209](https://github.com/growthbook/growthbook-flutter/issues/209)) ([d581fe7](https://github.com/growthbook/growthbook-flutter/commit/d581fe78a7e083786df6c47daf8b111b5bc74244))
+
 ## [5.1.1](https://github.com/growthbook/growthbook-flutter/compare/v5.1.0...v5.1.1) (2026-11-26)
 
 
