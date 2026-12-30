@@ -825,6 +825,95 @@ void main() {
         second.close();
       });
 
+      test('delivers features events without an id field', () async {
+        const ssePayload = 'event: features\ndata: {"version":"1"}\n\n'
+            'event: features\ndata: {"version":"2"}\n\n'
+            'id:\nevent: features\ndata: {"version":"3"}\n\n';
+
+        final c = DioClient();
+        c.client.httpClientAdapter = _OnceThenErrorAdapter(
+          ResponseBody.fromString(ssePayload, 200, headers: {
+            'content-type': ['text/event-stream']
+          }),
+        );
+
+        final versions = <String>[];
+        final done = Completer<void>();
+        await c.consumeSseConnections(
+          'http://test.com/sse',
+          (data) async {
+            versions.add(data['version'] as String);
+            if (versions.length == 3 && !done.isCompleted) done.complete();
+          },
+          (e, s) {
+            if (!done.isCompleted) done.complete();
+          },
+        );
+
+        await done.future.timeout(const Duration(seconds: 5));
+        expect(versions, ['1', '2', '3']);
+      });
+
+      test('event without id does not clear lastEventId', () async {
+        const ssePayload = 'id: 1\nevent: features\ndata: {"version":"1"}\n\n'
+            'event: features\ndata: {"version":"no-id"}\n\n'
+            'id: 1\nevent: features\ndata: {"version":"dup-1"}\n\n'
+            'id: 2\nevent: features\ndata: {"version":"2"}\n\n';
+
+        final c = DioClient();
+        c.client.httpClientAdapter = _OnceThenErrorAdapter(
+          ResponseBody.fromString(ssePayload, 200, headers: {
+            'content-type': ['text/event-stream']
+          }),
+        );
+
+        final versions = <String>[];
+        final done = Completer<void>();
+        await c.consumeSseConnections(
+          'http://test.com/sse',
+          (data) async {
+            versions.add(data['version'] as String);
+            if (data['version'] == '2' && !done.isCompleted) done.complete();
+          },
+          (e, s) {
+            if (!done.isCompleted) done.complete();
+          },
+        );
+
+        await done.future.timeout(const Duration(seconds: 5));
+        expect(versions, ['1', 'no-id', '2']);
+      });
+
+      test('empty id resets lastEventId so subsequent same id is delivered',
+          () async {
+        const ssePayload = 'id: 1\nevent: features\ndata: {"version":"1"}\n\n'
+            'id:\nevent: features\ndata: {"version":"reset"}\n\n'
+            'id: 1\nevent: features\ndata: {"version":"1-again"}\n\n';
+
+        final c = DioClient();
+        c.client.httpClientAdapter = _OnceThenErrorAdapter(
+          ResponseBody.fromString(ssePayload, 200, headers: {
+            'content-type': ['text/event-stream']
+          }),
+        );
+
+        final versions = <String>[];
+        final done = Completer<void>();
+        await c.consumeSseConnections(
+          'http://test.com/sse',
+          (data) async {
+            versions.add(data['version'] as String);
+            if (versions.length == 3 && !done.isCompleted) done.complete();
+          },
+          (e, s) {
+            if (!done.isCompleted) done.complete();
+          },
+        );
+
+        await done.future.timeout(const Duration(seconds: 5));
+        expect(versions, ['1', 'reset', '1-again']);
+      });
+
       test('calls onError when SSE connection fails immediately', () async {
         final c = DioClient();
         c.client.httpClientAdapter = _MockAdapter((options) async {
