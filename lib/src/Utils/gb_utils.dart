@@ -754,6 +754,7 @@ class GBUtils {
     var globalContext = GlobalContext(
       features: gbContext.features,
       savedGroups: gbContext.savedGroups,
+      experiments: gbContext.experiments,
     );
 
     var userContext = UserContext(

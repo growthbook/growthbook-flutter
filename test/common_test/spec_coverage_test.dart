@@ -12,6 +12,7 @@ const _runSections = {
   'run': 'gb_experiment_run_test.dart',
   'chooseVariation': 'gb_utils_test.dart',
   'getQueryStringOverride': 'spec_coverage_test.dart',
+  'urlRedirect': 'url_redirect_test.dart',
   'inNamespace': 'gb_utils_test.dart',
   'getEqualWeights': 'gb_utils_test.dart',
   'decrypt': 'gb_utils_test.dart',
@@ -32,7 +33,6 @@ const _excludedSections = {
       'reducePayload) are not implemented for client SDKs to start with',
   'reducePayload': 'The payload reduction methods (pruneCondition, '
       'reducePayload) are not implemented for client SDKs to start with',
-  'urlRedirect': 'URL redirects are a browser feature this SDK lacks',
   'contextualBandit': 'This SDK does not support contextual bandits yet',
 };
 

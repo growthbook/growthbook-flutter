@@ -41,6 +41,9 @@ GBExperiment _$GBExperimentFromJson(Map<String, dynamic> json) => GBExperiment(
       phase: json['phase'] as String?,
       customFields: (json['customFields'] as Map<String, dynamic>?),
       urlPatterns: GBUrlTarget.listFromJson(json['urlPatterns']),
+      persistQueryString: json['persistQueryString'] as bool?,
+      status: json['status'] as String?,
+      manual: json['manual'] as bool?,
     );
 
 Map<String, dynamic> _$GBExperimentToJson(GBExperiment instance) =>
@@ -68,4 +71,7 @@ Map<String, dynamic> _$GBExperimentToJson(GBExperiment instance) =>
       'phase': instance.phase,
       'customFields': instance.customFields,
       'urlPatterns': instance.urlPatterns,
+      'persistQueryString': instance.persistQueryString,
+      'status': instance.status,
+      'manual': instance.manual,
     };

@@ -13,6 +13,8 @@ abstract class CryptoProtocol {
       String encryptedString, String encryptionKey);
   SavedGroupsValues? getSavedGroupsFromEncryptedFeatures(
       String encryptedString, String encryptionKey);
+  List<GBExperiment>? getExperimentsFromEncryptedExperiments(
+      String encryptedString, String encryptionKey);
 }
 
 // Dart equivalent of Crypto class
@@ -83,8 +85,7 @@ class Crypto implements CryptoProtocol {
     return decryptedBytes;
   }
 
-  Map<String, dynamic>? _decryptString(
-      String encryptedString, String encryptionKey) {
+  T? _decryptString<T>(String encryptedString, String encryptionKey) {
     final List<String> arrayEncryptedString = encryptedString.split('.');
     final String iv = arrayEncryptedString.first;
     final String cipherText = arrayEncryptedString.last;
@@ -95,7 +96,7 @@ class Crypto implements CryptoProtocol {
     try {
       final List<int> plainTextBuffer =
           decrypt(keyBase64, ivBase64, cipherTextBase64);
-      return jsonDecode(utf8.decode(plainTextBuffer));
+      return jsonDecode(utf8.decode(plainTextBuffer)) as T;
     } catch (e) {
       logger.e('Error decrypting: $e');
     }
@@ -120,6 +121,13 @@ class Crypto implements CryptoProtocol {
   SavedGroupsValues? getSavedGroupsFromEncryptedFeatures(
       String encryptedString, String encryptionKey) {
     return _decryptString(encryptedString, encryptionKey);
+  }
+
+  @override
+  List<GBExperiment>? getExperimentsFromEncryptedExperiments(
+      String encryptedString, String encryptionKey) {
+    return GBExperiment.listFromJson(
+        _decryptString<List<dynamic>>(encryptedString, encryptionKey));
   }
 }
 

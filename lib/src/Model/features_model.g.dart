@@ -14,6 +14,8 @@ FeaturedDataModel _$FeaturedDataModelFromJson(Map<String, dynamic> json) =>
       encryptedFeatures: json['encryptedFeatures'] as String?,
       savedGroups: json['savedGroups'] as Map<String, dynamic>?,
       encryptedSavedGroups: json['encryptedSavedGroups'] as String?,
+      experiments: GBExperiment.listFromJson(json['experiments']),
+      encryptedExperiments: json['encryptedExperiments'] as String?,
     );
 
 Map<String, dynamic> _$FeaturedDataModelToJson(FeaturedDataModel instance) =>
@@ -24,6 +26,8 @@ Map<String, dynamic> _$FeaturedDataModelToJson(FeaturedDataModel instance) =>
       'encryptedFeatures': instance.encryptedFeatures,
       'savedGroups': instance.savedGroups,
       'encryptedSavedGroups': instance.encryptedSavedGroups,
+      'experiments': instance.experiments,
+      'encryptedExperiments': instance.encryptedExperiments,
     };
 
 Value? _$JsonConverterFromJson<Json, Value>(

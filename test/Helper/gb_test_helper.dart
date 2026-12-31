@@ -50,6 +50,10 @@ class GBTestHelper {
     return testData['getEqualWeights'];
   }
 
+  static List getUrlRedirectData() {
+    return testData['urlRedirect'];
+  }
+
   static List getQueryStringOverrideData() {
     return testData['getQueryStringOverride'];
   }

@@ -104,7 +104,7 @@ class ExperimentEvaluator {
       }
     }
 
-    if (!experiment.active) {
+    if (!experiment.active || experiment.status == 'draft') {
       return _getExperimentResult(
         featureId: featureId,
         context: context,
@@ -305,7 +305,8 @@ class ExperimentEvaluator {
       );
     }
 
-    if (context.options.isQaMode) {
+    // A stopped experiment only runs for its released variation, forced above
+    if (context.options.isQaMode || experiment.status == 'stopped') {
       return _getExperimentResult(
         featureId: featureId,
         context: context,

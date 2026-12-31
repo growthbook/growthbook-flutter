@@ -21,6 +21,7 @@ class GBContext {
     SavedGroupsValues? savedGroups,
     this.url,
     this.remoteGroupIds,
+    this.experiments = const [],
   })  : _savedGroups = savedGroups,
         _hasRemoteSavedGroups = _containsRemoteGroup(savedGroups);
 
@@ -85,6 +86,10 @@ class GBContext {
 
   ///A URL string that is used for experiment evaluation, as well as forcing feature values.
   String? url;
+
+  /// Experiments from the payload that run by URL instead of through a feature.
+  /// See [GrowthBookSDK.getRedirectUrl].
+  List<GBExperiment> experiments;
 
   /// The ids of the remote saved groups the user is in, resolved by the app.
   /// `null` means unresolved, which is not the same as no groups: see

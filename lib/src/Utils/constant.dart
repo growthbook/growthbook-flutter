@@ -11,6 +11,8 @@ class Constant {
 
   static String savedGroupsCache = 'savedGroupCache';
 
+  static String experimentsCache = 'experimentsCache';
+
   /// Attribute holding the ids of the remote saved groups the user is in.
   /// Internal attributes start with `__gb_`, matching GrowthBook's back end.
   static const String remoteGroupIdsAttribute = '__gb_remoteGroupIds';

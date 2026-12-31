@@ -18,6 +18,10 @@ abstract class FeaturesFlowDelegate {
       {required SavedGroupsValues savedGroups, required bool isRemote});
   void savedGroupsFetchFailed(
       {required GBError? error, required bool isRemote});
+
+  /// Called before the features of the same payload are delivered.
+  void experimentsFetchedSuccessfully(
+      {required List<GBExperiment> experiments, required bool isRemote}) {}
 }
 
 class FeatureDataSource {
@@ -65,6 +69,7 @@ class FeatureDataSource {
       attributes: params?.attributes,
       forcedFeatures: params?.forcedFeatures,
       forcedVariations: params?.forcedVariations,
+      url: params?.url,
     ).toJson();
 
     await client.consumePostRequest(

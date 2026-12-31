@@ -11,6 +11,8 @@ class FeaturedDataModel {
     required this.encryptedFeatures,
     this.savedGroups,
     this.encryptedSavedGroups,
+    this.experiments,
+    this.encryptedExperiments,
   });
 
   @GBFeaturesConverter()
@@ -21,6 +23,13 @@ class FeaturedDataModel {
   final SavedGroupsValues? savedGroups;
 
   final String? encryptedSavedGroups;
+
+  /// Experiments that run by URL instead of through a feature, such as URL
+  /// redirects. Only sent when the SDK Connection includes them.
+  @JsonKey(fromJson: GBExperiment.listFromJson)
+  final List<GBExperiment>? experiments;
+
+  final String? encryptedExperiments;
 
   factory FeaturedDataModel.fromJson(Map<String, dynamic> json) =>
       _$FeaturedDataModelFromJson(json);
