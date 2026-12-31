@@ -34,6 +34,15 @@ class FeatureViewModel {
 
   Completer<void>? _ongoingFetch;
 
+  /// Completes once no request is in flight, whether it succeeded or not.
+  Future<void> waitForOngoingFetch() async {
+    try {
+      await _ongoingFetch?.future;
+    } catch (_) {
+      // Reported to the delegate by the fetch itself
+    }
+  }
+
   Future<void> connectBackgroundSync() async {
     await source.fetchFeatures(
       featureRefreshStrategy: FeatureRefreshStrategy.SERVER_SENT_EVENTS,
@@ -67,6 +76,7 @@ class FeatureViewModel {
           final featureMap = _fetchCachedFeatures(receivedData);
           if (featureMap != null) {
             await _serveCachedSavedGroups();
+            await _serveCachedExperiments();
             delegate.featuresFetchedSuccessfully(
               gbFeatures: featureMap,
               isRemote: false,
@@ -84,6 +94,7 @@ class FeatureViewModel {
 
         if (featureMap != null) {
           await _serveCachedSavedGroups();
+          await _serveCachedExperiments();
           delegate.featuresFetchedSuccessfully(
             gbFeatures: featureMap,
             isRemote: false,
@@ -215,6 +226,60 @@ class FeatureViewModel {
     );
   }
 
+  /// Like saved groups, experiments are cached apart from the features.
+  Future<void> _serveCachedExperiments() async {
+    final receivedData =
+        await manager.getContent(fileName: Constant.experimentsCache);
+    if (receivedData == null) return;
+
+    try {
+      final experiments = GBExperiment.listFromJson(
+          jsonDecode(utf8Decoder.convert(receivedData)));
+      if (experiments == null) return;
+      delegate.experimentsFetchedSuccessfully(
+        experiments: experiments,
+        isRemote: false,
+      );
+    } on FormatException catch (e) {
+      log('Failed to parse cached experiments, clearing corrupt cache: $e');
+      await manager.removeContent(fileName: Constant.experimentsCache);
+    }
+  }
+
+  void _handleExperiments(FeaturedDataModel data) {
+    final experiments = _experimentsOf(data);
+    if (experiments == null) return;
+
+    delegate.experimentsFetchedSuccessfully(
+      experiments: experiments,
+      isRemote: true,
+    );
+    manager.putData(
+      fileName: Constant.experimentsCache,
+      content: utf8Encoder.convert(jsonEncode(experiments)),
+    );
+  }
+
+  /// The experiments of a payload, or `null` when they can't be decrypted and
+  /// the previous ones should stay. A payload without any has none: the SDK
+  /// Connection may have stopped including them.
+  List<GBExperiment>? _experimentsOf(FeaturedDataModel data) {
+    final encrypted = data.encryptedExperiments;
+    if (encrypted == null) return data.experiments ?? const [];
+
+    if (encryptionKey.isEmpty) {
+      logError('Encryption key is missing.');
+      return null;
+    }
+    try {
+      return Crypto()
+          .getExperimentsFromEncryptedExperiments(encrypted, encryptionKey);
+    } catch (e) {
+      logError('Failed to decrypt experiments.');
+      return null;
+    }
+  }
+
   Future<bool> prepareFeaturesData(FeaturedDataModel data) async {
     try {
       // If both features and encryptedFeatures are null, log JSON as null
@@ -222,6 +287,9 @@ class FeatureViewModel {
         log("JSON is null.");
         return false;
       } else {
+        // First, as features notify the app that the payload is ready, and
+        // sticky buckets are looked up by the attributes of both
+        _handleExperiments(data);
         return await handleValidFeatures(data);
       }
     } catch (e, s) {

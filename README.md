@@ -320,7 +320,7 @@ final sdk = await GBSDKBuilderApp(
   url: 'https://example.com/',
 ).initialize();
 
-sdk.setUrl('https://example.com/checkout?step=1');
+await sdk.setUrl('https://example.com/checkout?step=1');
 
 final result = sdk.run(GBExperiment(
   key: 'checkout_layout',
@@ -346,9 +346,53 @@ such as `*` match.
 `myapp://home/offers` work too, but `simple` patterns ignore the scheme. The
 check comes before forced variations and query string overrides.
 
+With remote evaluation, `setUrl` sends the URL to the server and completes when
+the new evaluation arrives, so await it. Otherwise it applies right away.
+
 `regex` patterns run on the calling isolate and Dart can't time them out. Avoid
 nested repetition such as `(.*a+)+`, which can freeze the app on some URLs,
 especially if URLs come from outside, as deep links do.
+
+#### URL redirects
+
+A URL redirect experiment sends each variation to its own URL. The SDK resolves
+that URL, and the app navigates:
+
+```dart
+await sdk.setUrl('https://example.com/pricing');
+
+final redirectUrl = sdk.getRedirectUrl();
+if (redirectUrl != null) {
+  openUrl(redirectUrl); // your app's navigation
+}
+```
+
+Call it when the route changes, before showing the page. The current URL and the
+redirect URLs must be absolute; deep links such as `myapp://home/offers` count.
+The first redirect experiment the user is in decides, and its exposure is
+tracked even if the user stays on the page.
+
+The experiments come from the payload when the SDK Connection includes URL
+redirects. To evaluate your own, pass them in:
+
+```dart
+sdk.getRedirectUrl(experiments: [
+  GBExperiment(
+    key: 'pricing_page',
+    variations: [
+      <String, dynamic>{},
+      {'urlRedirect': 'https://example.com/pricing-new'},
+    ],
+    urlPatterns: const [
+      GBUrlTarget(
+        type: GBUrlTargetType.simple,
+        pattern: 'https://example.com/pricing',
+      ),
+    ],
+    persistQueryString: true, // keep the current query parameters
+  ),
+]);
+```
 
 ### User Attributes & Targeting
 

@@ -9,6 +9,7 @@ import 'package:growthbook_sdk_flutter/src/Model/remote_eval_model.dart';
 import 'package:growthbook_sdk_flutter/src/MultiUserMode/Model/evaluation_context.dart';
 import 'package:growthbook_sdk_flutter/src/Utils/crypto.dart';
 import 'package:growthbook_sdk_flutter/src/Utils/logger.dart';
+import 'package:growthbook_sdk_flutter/src/Utils/url_redirects.dart';
 
 typedef VoidCallback = void Function();
 
@@ -453,6 +454,25 @@ class GrowthBookSDK extends FeaturesFlowDelegate {
     return result;
   }
 
+  /// Returns the URL that a URL redirect experiment sends the user to, or
+  /// `null` when they should stay where they are.
+  ///
+  /// Evaluates the redirect experiments of the payload, or [experiments] when
+  /// given, against the URL set with [setUrl], which must be absolute. They run
+  /// in order as in [run], exposure tracking included, until the user is in
+  /// one; that one decides. The SDK doesn't navigate by itself.
+  ///
+  /// ```dart
+  /// await sdk.setUrl('https://example.com/pricing');
+  /// final redirectUrl = sdk.getRedirectUrl();
+  /// if (redirectUrl != null) openUrl(redirectUrl);
+  /// ```
+  String? getRedirectUrl({List<GBExperiment>? experiments}) {
+    if (experiments == null) _triggerBackgroundRefreshIfNeeded();
+    return UrlRedirects.resolve(
+        experiments ?? _context.experiments, _context.url, run);
+  }
+
   Map<StickyAttributeKey, StickyAssignmentsDocument>
       getStickyBucketAssignmentDocs() {
     return _context.stickyBucketAssignmentDocs ?? {};
@@ -552,9 +572,17 @@ class GrowthBookSDK extends FeaturesFlowDelegate {
   /// Updates the URL that experiment `urlPatterns` and query string overrides
   /// are evaluated against. Call it when the route changes; it applies from the
   /// next evaluation. Pass `null` to clear it.
-  void setUrl(String? url) {
+  ///
+  /// In remote-eval mode the server evaluates the URL, so this also triggers a
+  /// fresh remote evaluation. Await it before evaluating anything by URL.
+  Future<void> setUrl(String? url) async {
     _context.url = url;
     _updateEvaluationContext();
+    if (!_context.remoteEval) return;
+
+    // A request in flight carries the previous URL, and a refresh would join it
+    await _featureViewModel.waitForOngoingFetch();
+    await refreshForRemoteEval();
   }
 
   /// The setForcedFeatures method updates forced features
@@ -615,6 +643,7 @@ class GrowthBookSDK extends FeaturesFlowDelegate {
       forcedFeatures: _forcedFeatures,
       forcedVariations:
           _evaluationContext.userContext.forcedVariationsMap ?? {},
+      url: _context.url,
     );
 
     await _featureViewModel.fetchFeatures(
@@ -655,6 +684,13 @@ class GrowthBookSDK extends FeaturesFlowDelegate {
       _refreshHandler?.call(false);
       _refreshHandlerV2?.call(false, error);
     }
+  }
+
+  @override
+  void experimentsFetchedSuccessfully(
+      {required List<GBExperiment> experiments, required bool isRemote}) {
+    _context.experiments = experiments;
+    _updateEvaluationContext();
   }
 
   @override

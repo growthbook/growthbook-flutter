@@ -5,6 +5,7 @@ import 'package:growthbook_sdk_flutter/growthbook_sdk_flutter.dart';
 import 'gb_parent_condition.dart';
 import '../Utils/gb_filter.dart';
 import '../Utils/gb_variation_meta.dart';
+import '../Utils/logger.dart';
 
 part 'experiment.g.dart';
 
@@ -35,6 +36,9 @@ class GBExperiment {
     this.phase,
     this.customFields,
     this.urlPatterns,
+    this.persistQueryString,
+    this.status,
+    this.manual,
   });
 
   /// The globally unique tracking key for the experiment
@@ -115,6 +119,33 @@ class GBExperiment {
   @JsonKey(fromJson: GBUrlTarget.listFromJson)
   List<GBUrlTarget>? urlPatterns;
 
+  /// Whether a redirect of this experiment carries over the query parameters of
+  /// the current URL
+  bool? persistQueryString;
+
+  /// `draft`, `running` or `stopped`. A draft only runs through an override,
+  /// and a stopped experiment only through [force] or an override.
+  String? status;
+
+  /// Whether the experiment has to be triggered by hand, so
+  /// [GrowthBookSDK.getRedirectUrl] skips it
+  bool? manual;
+
+  /// Decodes a payload's list of experiments, leaving out any that is
+  /// malformed so that it doesn't take the features down with it.
+  static List<GBExperiment>? listFromJson(Object? json) {
+    if (json is! List) return null;
+    final experiments = <GBExperiment>[];
+    for (final item in json) {
+      try {
+        experiments.add(GBExperiment.fromJson(item as Map<String, dynamic>));
+      } catch (e) {
+        logger.w('Skip malformed experiment: ${e.runtimeType}');
+      }
+    }
+    return experiments;
+  }
+
   factory GBExperiment.fromJson(Map<String, dynamic> value) =>
       _$GBExperimentFromJson(value);
 
@@ -143,6 +174,9 @@ class GBExperiment {
         "name: $name \n"
         "phase: $phase \n"
         "customFields: $customFields \n"
-        "urlPatterns: $urlPatterns \n";
+        "urlPatterns: $urlPatterns \n"
+        "persistQueryString: $persistQueryString \n"
+        "status: $status \n"
+        "manual: $manual \n";
   }
 }

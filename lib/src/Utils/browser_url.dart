@@ -13,10 +13,12 @@ class BrowserUrl {
     required this.origin,
     required this.host,
     required this.path,
-    required this.hash,
-    required this.href,
-    required String query,
-  }) : _query = query;
+    required String beforeQuery,
+    required String? query,
+    required String? fragment,
+  })  : _beforeQuery = beforeQuery,
+        _query = query,
+        _fragment = fragment;
 
   /// `scheme://host`, or the string `null` for schemes that have no origin.
   final String origin;
@@ -25,10 +27,26 @@ class BrowserUrl {
   final String host;
   final String path;
 
+  final String _beforeQuery;
+  final String? _query;
+  final String? _fragment;
+
   /// The fragment with its `#`, or an empty string.
-  final String hash;
-  final String href;
-  final String _query;
+  String get hash => (_fragment ?? '').isEmpty ? '' : '#$_fragment';
+
+  String get href => _hrefWith(_query);
+
+  /// [href] with [params] as its query.
+  String hrefWithQuery(List<MapEntry<String, String>> params) => _hrefWith([
+        for (final param in params)
+          '${_encodeForm(param.key)}=${_encodeForm(param.value)}',
+      ].join('&'));
+
+  String _hrefWith(String? query) => [
+        _beforeQuery,
+        if (query != null) '?$query',
+        if (_fragment != null) '#$_fragment',
+      ].join();
 
   static const _defaultPorts = {
     'http': 80,
@@ -48,8 +66,9 @@ class BrowserUrl {
   static final _strayPercent = RegExp('%(?![0-9a-fA-F]{2})');
 
   /// Parses [input], taking `https://`[baseHost] as the base of a relative
-  /// URL. Returns `null` when a browser would reject it.
-  static BrowserUrl? tryParse(String input, {required String baseHost}) {
+  /// URL. Returns `null` when a browser would reject it, or when it is relative
+  /// and there is no [baseHost].
+  static BrowserUrl? tryParse(String input, {String? baseHost}) {
     var rest = input.replaceAll(_outerControls, '').replaceAll(_lineBreaks, '');
 
     String? fragment;
@@ -58,6 +77,7 @@ class BrowserUrl {
     (rest, query) = _cut(rest, '?');
 
     final schemeMatch = _scheme.stringMatch(rest);
+    if (schemeMatch == null && baseHost == null) return null;
     final scheme = schemeMatch == null
         ? 'https'
         : schemeMatch.substring(0, schemeMatch.length - 1).toLowerCase();
@@ -68,8 +88,8 @@ class BrowserUrl {
     if (isSpecial) rest = rest.replaceAll(r'\', '/');
 
     // Without `//`, a URL with the scheme of its base is relative to it
-    final isRelative =
-        schemeMatch == null || (scheme == 'https' && !rest.startsWith('//'));
+    final isRelative = schemeMatch == null ||
+        (baseHost != null && scheme == 'https' && !rest.startsWith('//'));
 
     String? authority;
     if (hasDefaultPort && (!isRelative || rest.startsWith('//'))) {
@@ -106,32 +126,24 @@ class BrowserUrl {
       path = _resolveDots(_encode(rest, ' "<>^`{}'));
     }
 
-    final encodedQuery =
-        query == null ? null : _encode(query, isSpecial ? ' "<>\'' : ' "<>');
-    final encodedFragment =
-        fragment == null ? null : _encode(fragment, ' "<>`');
-
     return BrowserUrl._(
       origin: hasDefaultPort ? '$scheme://$host' : 'null',
       host: host,
       path: path,
-      query: encodedQuery ?? '',
-      hash: encodedFragment == null || encodedFragment.isEmpty
-          ? ''
-          : '#$encodedFragment',
-      href: [
+      beforeQuery: [
         '$scheme:',
         if (authority != null) '//$userInfo$host',
         path,
-        if (encodedQuery != null) '?$encodedQuery',
-        if (encodedFragment != null) '#$encodedFragment',
       ].join(),
+      query:
+          query == null ? null : _encode(query, isSpecial ? ' "<>\'' : ' "<>'),
+      fragment: fragment == null ? null : _encode(fragment, ' "<>`'),
     );
   }
 
   /// The decoded query parameters in order, duplicates included.
   List<MapEntry<String, String>> get queryParams => [
-        for (final param in _query.split('&'))
+        for (final param in (_query ?? '').split('&'))
           if (param.isNotEmpty)
             if (_cut(param, '=') case (final name, final value))
               MapEntry(_decode(name), _decode(value ?? '')),
@@ -140,6 +152,10 @@ class BrowserUrl {
   static String _decode(String part) =>
       Uri.decodeQueryComponent(part.replaceAll(_strayPercent, '%25'),
           encoding: const Utf8Codec(allowMalformed: true));
+
+  /// Encodes [text] as a browser's `URLSearchParams` does.
+  static String _encodeForm(String text) =>
+      _encode(text, ' !"#\$%&\'()+,/:;<=>?@[\\]^`{|}~').replaceAll('%20', '+');
 
   static (String, String?) _cut(String text, String separator) {
     final i = text.indexOf(separator);
