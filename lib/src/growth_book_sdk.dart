@@ -549,6 +549,14 @@ class GrowthBookSDK extends FeaturesFlowDelegate {
         'group ids. Rules using them won\'t match. See setRemoteGroupIds.');
   }
 
+  /// Updates the URL that experiment `urlPatterns` and query string overrides
+  /// are evaluated against. Call it when the route changes; it applies from the
+  /// next evaluation. Pass `null` to clear it.
+  void setUrl(String? url) {
+    _context.url = url;
+    _updateEvaluationContext();
+  }
+
   /// The setForcedFeatures method updates forced features
   void setForcedFeatures(List<dynamic> forcedFeatures) {
     _forcedFeatures = forcedFeatures;

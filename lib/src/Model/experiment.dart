@@ -34,6 +34,7 @@ class GBExperiment {
     this.name,
     this.phase,
     this.customFields,
+    this.urlPatterns,
   });
 
   /// The globally unique tracking key for the experiment
@@ -109,6 +110,11 @@ class GBExperiment {
   /// Custom fields defined in the GrowthBook UI
   Map<String, dynamic>? customFields;
 
+  /// URL targeting rules. When set, the experiment only runs if the SDK's URL
+  /// is targeted by them; an empty list targets no URL.
+  @JsonKey(fromJson: GBUrlTarget.listFromJson)
+  List<GBUrlTarget>? urlPatterns;
+
   factory GBExperiment.fromJson(Map<String, dynamic> value) =>
       _$GBExperimentFromJson(value);
 
@@ -136,6 +142,7 @@ class GBExperiment {
         "seed: $seed \n"
         "name: $name \n"
         "phase: $phase \n"
-        "customFields: $customFields \n";
+        "customFields: $customFields \n"
+        "urlPatterns: $urlPatterns \n";
   }
 }

@@ -308,6 +308,48 @@ if (purchaseCompleted) {
 }
 ```
 
+#### URL targeting
+
+Set `urlPatterns` to run an experiment only on certain URLs. The SDK doesn't
+read the current URL by itself, so pass it in and update it when the route
+changes:
+
+```dart
+final sdk = await GBSDKBuilderApp(
+  // ...
+  url: 'https://example.com/',
+).initialize();
+
+sdk.setUrl('https://example.com/checkout?step=1');
+
+final result = sdk.run(GBExperiment(
+  key: 'checkout_layout',
+  variations: ['control', 'compact'],
+  urlPatterns: const [
+    GBUrlTarget(
+      type: GBUrlTargetType.simple,
+      pattern: 'https://example.com/checkout*',
+    ),
+    GBUrlTarget(
+      type: GBUrlTargetType.regex,
+      pattern: r'[?&]preview=',
+      include: false,
+    ),
+  ],
+));
+```
+
+The experiment runs when no exclude rule matches and at least one include rule
+does (or there are no include rules). Without a URL, only catch-all patterns
+such as `*` match.
+`simple` patterns support `*` as a wildcard. Deep links such as
+`myapp://home/offers` work too, but `simple` patterns ignore the scheme. The
+check comes before forced variations and query string overrides.
+
+`regex` patterns run on the calling isolate and Dart can't time them out. Avoid
+nested repetition such as `(.*a+)+`, which can freeze the app on some URLs,
+especially if URLs come from outside, as deep links do.
+
 ### User Attributes & Targeting
 
 ```dart

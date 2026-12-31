@@ -3,6 +3,7 @@ import 'package:growthbook_sdk_flutter/growthbook_sdk_flutter.dart';
 import '../MultiUserMode/Model/evaluation_context.dart';
 import '../Utils/gb_variation_meta.dart';
 import '../Utils/logger.dart';
+import '../Utils/url_targeting.dart';
 
 class ExperimentEvaluator {
   // Takes Context and Experiment and returns ExperimentResult
@@ -16,6 +17,21 @@ class ExperimentEvaluator {
         featureId: featureId,
         experiment: experiment,
         context: context,
+        variationIndex: -1,
+        hashUsed: false,
+      );
+    }
+
+    // URL targeting comes before any override, so that a forced variation can't
+    // enroll the user on a URL the experiment doesn't target
+    final urlPatterns = experiment.urlPatterns;
+    if (urlPatterns != null &&
+        !UrlTargeting.isUrlTargeted(context.options.url, urlPatterns)) {
+      logger.d('Skip because of url targeting');
+      return _getExperimentResult(
+        featureId: featureId,
+        context: context,
+        experiment: experiment,
         variationIndex: -1,
         hashUsed: false,
       );
