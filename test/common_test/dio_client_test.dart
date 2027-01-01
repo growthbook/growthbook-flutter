@@ -914,6 +914,34 @@ void main() {
         expect(versions, ['1', 'reset', '1-again']);
       });
 
+      test('delivers consecutive features events with an empty id', () async {
+        const ssePayload = 'id:\nevent: features\ndata: {"version":"1"}\n\n'
+            'id:\nevent: features\ndata: {"version":"2"}\n\n';
+
+        final c = DioClient();
+        c.client.httpClientAdapter = _OnceThenErrorAdapter(
+          ResponseBody.fromString(ssePayload, 200, headers: {
+            'content-type': ['text/event-stream']
+          }),
+        );
+
+        final versions = <String>[];
+        final done = Completer<void>();
+        await c.consumeSseConnections(
+          'http://test.com/sse',
+          (data) async {
+            versions.add(data['version'] as String);
+            if (versions.length == 2 && !done.isCompleted) done.complete();
+          },
+          (e, s) {
+            if (!done.isCompleted) done.complete();
+          },
+        );
+
+        await done.future.timeout(const Duration(seconds: 5));
+        expect(versions, ['1', '2']);
+      });
+
       test('calls onError when SSE connection fails immediately', () async {
         final c = DioClient();
         c.client.httpClientAdapter = _MockAdapter((options) async {

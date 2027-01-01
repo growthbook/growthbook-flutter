@@ -137,6 +137,8 @@ class DioClient extends BaseClient {
                     return;
                   }
                   if (scope.isClosed) return;
+                  // A null id means the field was absent, so the last id is kept.
+                  // An empty id was sent explicitly and resets it (SSE spec).
                   if (eventId != null) {
                     scope.lastEventId = eventId.isEmpty ? null : eventId;
                     // ignore: deprecated_member_use_from_same_package
