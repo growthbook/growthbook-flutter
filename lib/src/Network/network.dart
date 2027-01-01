@@ -121,8 +121,10 @@ class DioClient extends BaseClient {
               .listen(
             (sseModel) async {
               log('SSE event received: ${sseModel.name}');
+              final eventId = sseModel.id;
+              final hasEventId = eventId != null && eventId.isNotEmpty;
               if (sseModel.name == "features" &&
-                  scope.lastEventId != sseModel.id) {
+                  (!hasEventId || scope.lastEventId != eventId)) {
                 final data = sseModel.data;
                 if (data == null || data.isEmpty) return;
                 try {
@@ -135,9 +137,13 @@ class DioClient extends BaseClient {
                     return;
                   }
                   if (scope.isClosed) return;
-                  scope.lastEventId = sseModel.id;
-                  // ignore: deprecated_member_use_from_same_package
-                  lastKnownId = sseModel.id;
+                  // A null id means the field was absent, so the last id is kept.
+                  // An empty id was sent explicitly and resets it (SSE spec).
+                  if (eventId != null) {
+                    scope.lastEventId = eventId.isEmpty ? null : eventId;
+                    // ignore: deprecated_member_use_from_same_package
+                    lastKnownId = scope.lastEventId;
+                  }
                   await onSuccess(decoded);
                 } catch (e, s) {
                   onError(e, s);
